@@ -1,0 +1,38 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.korsa.app",
+  "productName": "Korsa",
+  "directories": {
+    "output": "release",
+    "buildResources": "build"
+  },
+  "afterPack": "build/afterPack.cjs",
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*",
+    "python/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "python",
+      "to": "python"
+    },
+    {
+      "from": "build",
+      "to": "build"
+    }
+  ],
+  "win": {
+    "icon": "build/icon.ico",
+    "signAndEditExecutable": false,
+    "target": ["nsis"]
+  },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Korsa",
+    "runAfterFinish": false
+  }
+}
