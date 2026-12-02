@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   alignCuesToDomWords,
+  buildDomSpeechSegments,
   buildDomWordMap,
   buildFallbackEngagingScript,
   concatWavSegments,
@@ -12,7 +13,11 @@ import {
   prepareSpeakableSentence,
   wrapPcm16BytesAsWav,
 } from '../interactiveReadAloud';
-import { splitTextIntoOrpheusChunks } from '@/lib/aiTtsHelpers';
+import {
+  buildConfiguredAiVoiceList,
+  isGroqKeyConfigured,
+  splitTextIntoOrpheusChunks,
+} from '@/lib/aiTtsHelpers';
 
 describe('interactiveReadAloud word indexer', () => {
   it('indexes rendered words across headings, lists, bold text, and skips buttons/mathml', () => {
@@ -120,5 +125,30 @@ describe('interactiveReadAloud word indexer', () => {
     const story = buildFallbackEngagingScript('### Confidentiality\nKeeping secrets safe.\nNever share keys.');
     expect(story).toContain('Confidentiality');
     expect(story).toContain('Keeping secrets safe.');
+
+    // Verify smart <=185 char segment batching & strict Groq key gating
+    const batchDom = document.createElement('div');
+    batchDom.innerHTML = `<p>First short sentence.</p><p>Second short sentence.</p><p>Third short sentence.</p>`;
+    const batchMap = buildDomWordMap(batchDom);
+    const segments = buildDomSpeechSegments(batchMap, 185);
+    expect(segments).toHaveLength(1);
+    expect(segments[0].startWordIndex).toBe(0);
+    expect(segments[0].endWordIndex).toBe(8);
+
+    const noGroqCfg = {
+      activeEngine: 'agy' as const,
+      geminiApiKey: 'AIzaTest',
+      geminiModel: 'gemini-2.5-flash',
+      openaiBaseUrl: 'https://api.groq.com/openai/v1',
+      openaiApiKey: '',
+      openaiModel: 'openai/gpt-oss-20b',
+      shareKeysWithPhone: true,
+    };
+    expect(isGroqKeyConfigured(noGroqCfg)).toBe(false);
+    expect(buildConfiguredAiVoiceList(noGroqCfg)).toEqual([]);
+
+    const withGroqCfg = { ...noGroqCfg, openaiApiKey: 'gsk_test_123' };
+    expect(isGroqKeyConfigured(withGroqCfg)).toBe(true);
+    expect(buildConfiguredAiVoiceList(withGroqCfg).every((v) => v.provider === 'groq-orpheus')).toBe(true);
   });
 });

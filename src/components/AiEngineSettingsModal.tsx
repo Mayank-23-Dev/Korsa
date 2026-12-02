@@ -73,6 +73,11 @@ export const AiEngineSettingsModal: React.FC<AiEngineSettingsModalProps> = ({
     setSaving(true);
     try {
       const saved = await getStudyAPI().aiSettings.save(cfg);
+      try {
+        window.dispatchEvent(new CustomEvent('korsa-ai-config-changed', { detail: saved }));
+      } catch {
+        // ignore
+      }
       onConfigSaved(saved);
       onClose();
     } finally {

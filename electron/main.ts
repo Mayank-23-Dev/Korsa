@@ -96,145 +96,6 @@ function resolveOcrScript(): string {
   return path.resolve(__dirname, '../python/win_ocr.ps1');
 }
 
-function resolveTtsScript(): string {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, 'python', 'win_tts.ps1');
-  }
-  return path.resolve(__dirname, '../python/win_tts.ps1');
-}
-
-let ttsProc: ChildProcess | null = null;
-let ttsVoicesCache: TtsVoiceInfo[] = [];
-let ttsReadyPromise: Promise<TtsVoiceInfo[]> | null = null;
-let ttsReqSeq = 0;
-const ttsPendingRequests = new Map<
-  string,
-  { resolve: (res: TtsSpeakResult) => void; timer: NodeJS.Timeout }
->();
-
-function stopTtsProcess(): void {
-  const proc = ttsProc;
-  ttsProc = null;
-  ttsReadyPromise = null;
-  for (const [, entry] of ttsPendingRequests) {
-    clearTimeout(entry.timer);
-    entry.resolve({ ok: false, error: 'TTS stopped' });
-  }
-  ttsPendingRequests.clear();
-  if (!proc) return;
-  try {
-    if (proc.stdin && !proc.stdin.destroyed) {
-      proc.stdin.write(`${JSON.stringify({ cmd: 'quit' })}\n`);
-      proc.stdin.end();
-    }
-  } catch {
-    // ignore
-  }
-  setTimeout(() => {
-    try {
-      if (!proc.killed) proc.kill();
-    } catch {
-      // ignore
-    }
-  }, 300);
-}
-
-function ensureTtsProcess(): Promise<TtsVoiceInfo[]> {
-  if (ttsProc && !ttsProc.killed && ttsVoicesCache.length > 0) {
-    return Promise.resolve(ttsVoicesCache);
-  }
-  if (ttsReadyPromise) return ttsReadyPromise;
-
-  ttsReadyPromise = new Promise<TtsVoiceInfo[]>((resolve) => {
-    const scriptPath = resolveTtsScript();
-    if (!fs.existsSync(scriptPath)) {
-      ttsReadyPromise = null;
-      resolve([]);
-      return;
-    }
-
-    let settled = false;
-    const child = spawn(
-      'powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
-    );
-    ttsProc = child;
-
-    let buffer = '';
-    const readyTimer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(ttsVoicesCache);
-      }
-    }, 8000);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf-8');
-      let nl = buffer.indexOf('\n');
-      while (nl >= 0) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (line) {
-          try {
-            const msg = JSON.parse(line) as {
-              type?: string;
-              voices?: TtsVoiceInfo[];
-              id?: string;
-              ok?: boolean;
-              wavBase64?: string;
-              cues?: Array<{ startMs: number; text: string }>;
-              error?: string;
-            };
-            if (msg.type === 'ready') {
-              ttsVoicesCache = msg.voices ?? [];
-              clearTimeout(readyTimer);
-              if (!settled) {
-                settled = true;
-                resolve(ttsVoicesCache);
-              }
-            } else if (msg.type === 'audio' && msg.id) {
-              const pending = ttsPendingRequests.get(msg.id);
-              if (pending) {
-                clearTimeout(pending.timer);
-                ttsPendingRequests.delete(msg.id);
-                pending.resolve({
-                  ok: Boolean(msg.ok),
-                  wavBase64: msg.wavBase64,
-                  cues: msg.cues,
-                  error: msg.error,
-                });
-              }
-            }
-          } catch {
-            // ignore non-JSON lines
-          }
-        }
-        nl = buffer.indexOf('\n');
-      }
-    });
-
-    child.on('close', () => {
-      clearTimeout(readyTimer);
-      if (ttsProc === child) {
-        ttsProc = null;
-        ttsReadyPromise = null;
-      }
-      for (const [, pending] of ttsPendingRequests) {
-        clearTimeout(pending.timer);
-        pending.resolve({ ok: false, error: 'TTS process exited' });
-      }
-      ttsPendingRequests.clear();
-      if (!settled) {
-        settled = true;
-        resolve([]);
-      }
-    });
-  });
-
-  return ttsReadyPromise;
-}
-
 function resolveAppIcon(): string | undefined {
   const candidates = app.isPackaged
     ? [
@@ -637,55 +498,9 @@ function registerIpc(): void {
     stopSpeechProcess(false);
   });
 
-  const speakOfflineOneCore = async (opts: {
-    text: string;
-    voice?: string;
-    isHeading?: boolean;
-  }): Promise<TtsSpeakResult> => {
-    if (!opts.text?.trim()) return { ok: false, error: 'Empty text' };
-    await ensureTtsProcess();
-    if (!ttsProc || ttsProc.killed || !ttsProc.stdin || ttsProc.stdin.destroyed) {
-      return { ok: false, error: 'Windows OneCore TTS unavailable' };
-    }
-
-    const id = String(++ttsReqSeq);
-    return new Promise<TtsSpeakResult>((resolve) => {
-      const timer = setTimeout(() => {
-        ttsPendingRequests.delete(id);
-        resolve({ ok: false, error: 'TTS synthesis timed out' });
-      }, 12000);
-      ttsPendingRequests.set(id, {
-        resolve: (res) =>
-          resolve({
-            ...res,
-            audioBase64: res.wavBase64,
-            mimeType: res.wavBase64 ? 'audio/wav' : undefined,
-            provider: 'onecore',
-          }),
-        timer,
-      });
-      try {
-        ttsProc!.stdin!.write(
-          `${JSON.stringify({
-            cmd: 'speak',
-            id,
-            text: opts.text,
-            voice: opts.voice || '',
-            isHeading: Boolean(opts.isHeading),
-          })}\n`,
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        ttsPendingRequests.delete(id);
-        resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
-    });
-  };
-
   ipcMain.handle('tts:listVoices', async (): Promise<TtsVoiceInfo[]> => {
-    const offlineVoices = await ensureTtsProcess();
     const cfg = aiConfigStore.readConfig();
-    return mergeVoiceCatalog(cfg, offlineVoices);
+    return mergeVoiceCatalog(cfg);
   });
 
   ipcMain.handle(
@@ -695,7 +510,7 @@ function registerIpc(): void {
       opts: { text: string; voice?: string; isHeading?: boolean; styleMode?: 'exact' | 'engaging' },
     ): Promise<TtsSpeakResult> => {
       const cfg = aiConfigStore.readConfig();
-      return synthesizeMultiModelSpeech(opts, cfg, speakOfflineOneCore);
+      return synthesizeMultiModelSpeech(opts, cfg);
     },
   );
 
@@ -703,7 +518,7 @@ function registerIpc(): void {
     'tts:makeEngagingScript',
     async (_evt, opts: { content: string }): Promise<TtsEngagingScriptResult> => {
       const cfg = aiConfigStore.readConfig();
-      return generateEngagingMentorScript(opts.content, cfg, agyManager);
+      return generateEngagingMentorScript(opts.content, cfg);
     },
   );
 
@@ -868,7 +683,6 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   stopSpeechProcess(true);
-  stopTtsProcess();
   agyManager.killAll();
   companionServer?.stop();
 });

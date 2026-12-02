@@ -13,6 +13,7 @@ import {
   Download,
 } from 'lucide-react';
 import type { FlashcardItem } from '@/types/study';
+import { normalizeStudyMarkdown, rehypeLiteralBr } from '@/utils/citationParser';
 import { createFlashcard, isCardDue, sm2Schedule, type ReviewRating } from '@/utils/flashcards';
 
 interface FlashcardDeckModalProps {
@@ -250,8 +251,11 @@ export const FlashcardDeckModal: React.FC<FlashcardDeckModalProps> = ({
                 </div>
 
                 <div className="study-prose text-sm">
-                  <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-                    {flipped ? current.back : current.front}
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm, remarkMath]}
+                    rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+                  >
+                    {normalizeStudyMarkdown(flipped ? current.back : current.front)}
                   </ReactMarkdown>
                 </div>
 

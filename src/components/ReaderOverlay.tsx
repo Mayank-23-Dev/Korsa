@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { ReaderAnnotation, ReaderTarget, SourceIndex } from '@/types/study';
 import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
-import { normalizeStudyMarkdown } from '@/utils/citationParser';
+import { normalizeStudyMarkdown, rehypeLiteralBr } from '@/utils/citationParser';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -616,7 +616,10 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
 
         {!isLoading && !loadError && isMarkdown && (
           <div className="study-prose mx-auto max-w-4xl rounded-2xl border border-white/[0.08] bg-[#121317] p-6 md:p-8">
-            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm, remarkMath]}
+              rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+            >
               {normalizeStudyMarkdown(textContent)}
             </ReactMarkdown>
           </div>

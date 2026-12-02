@@ -18,11 +18,10 @@ import {
 } from './aiStreamClient';
 import {
   buildConfiguredAiVoiceList,
-  requestEngagingScriptFromRestApis,
-  synthesizeGeminiTts,
+  isGroqKeyConfigured,
+  requestGroqEngagingScript,
   synthesizeGroqOrpheusTts,
 } from './aiTtsHelpers';
-import { buildFallbackEngagingScript } from '@/utils/interactiveReadAloud';
 import {
   deleteMobileProject,
   getMobileAiConfig,
@@ -528,41 +527,27 @@ function createMobileFallbackAPI(): StudyAPI {
     tts: {
       listVoices: async () => {
         const cfg = await getMobileAiConfig();
-        return buildConfiguredAiVoiceList(cfg, false);
+        return buildConfiguredAiVoiceList(cfg);
       },
       speak: async (opts) => {
         const cfg = await getMobileAiConfig();
-        const v = (opts.voice || '').trim();
-        if (v.startsWith('gemini:') || (!v && cfg.geminiApiKey.trim() && cfg.activeEngine === 'gemini')) {
-          const target = v.startsWith('gemini:') ? v : 'gemini:Puck';
-          return synthesizeGeminiTts(opts.text, target, cfg.geminiApiKey).catch(() => ({
+        if (!isGroqKeyConfigured(cfg)) {
+          return {
             ok: false,
-            error: 'Use Web Speech fallback',
-          }));
+            error: 'Add a Groq API key in AI Keys to activate Orpheus AI Read Aloud.',
+          };
         }
-        if (v.startsWith('groq:')) {
-          return synthesizeGroqOrpheusTts(
-            opts.text,
-            v,
-            cfg.openaiApiKey,
-            cfg.openaiBaseUrl,
-            { isHeading: opts.isHeading, styleMode: opts.styleMode },
-          ).catch(() => ({
-            ok: false,
-            error: 'Use Web Speech fallback',
-          }));
-        }
-        return { ok: false, error: 'Use Web Speech fallback' };
+        return synthesizeGroqOrpheusTts(opts.text, opts.voice || 'groq:troy', cfg, {
+          isHeading: opts.isHeading,
+          styleMode: opts.styleMode,
+        }).catch((err) => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
       },
       makeEngagingScript: async (opts) => {
         const cfg = await getMobileAiConfig();
-        const apiRes = await requestEngagingScriptFromRestApis(opts.content, cfg);
-        if (apiRes.ok) return apiRes;
-        return {
-          ok: true,
-          script: buildFallbackEngagingScript(opts.content),
-          engine: 'Offline Mentor',
-        };
+        return requestGroqEngagingScript(opts.content, cfg);
       },
     },
     windowControls: {

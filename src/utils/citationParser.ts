@@ -93,6 +93,31 @@ export function normalizeStudyMarkdown(input: string): string {
         .replace(/\\\[\s*([\s\S]*?)\s*\\\]/g, (_m, inner: string) => `\n\n$$\n${inner.trim()}\n$$\n\n`)
         .replace(/\\\(\s*([\s\S]*?)\s*\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
 
+      // Normalize display `$$...$$` fences onto standalone lines so `$$\begin{aligned}` never turns `\begin{aligned}`
+      // into an info string and `\end{aligned}$$ ##### Heading` never leaks unclosed math across the rest of the card.
+      out = out.replace(/(?<!\\)\$\$([\s\S]*?)(?<!\\)\$\$/g, (_m, inner: string) => {
+        let body = inner.trim();
+        if (!body) return '';
+        if (/\\end\{aligned\}/.test(body) && !/\\begin\{aligned\}/.test(body)) {
+          body = `\\begin{aligned}\n${body}`;
+        }
+        if (/\\begin\{aligned\}/.test(body) && !/\\end\{aligned\}/.test(body)) {
+          body = `${body}\n\\end{aligned}`;
+        }
+        if ((body.includes('\n') || /&=/.test(body) || /\\\\/.test(body)) && !/\\begin\{/.test(body)) {
+          body = `\\begin{aligned}\n${body}\n\\end{aligned}`;
+        }
+        return `\n\n$$\n${body}\n$$\n\n`;
+      });
+
+      // If an unclosed `$$` still lingers (e.g., mid-stream or missing closing fence), cap it before headings/lists
+      out = out.replace(/(^|\n)\$\$[^\n]*\n([\s\S]*?)(?=\n#{1,6}\s|\n\|)/g, (_m, lead: string, body: string) => {
+        if (/\$\$/.test(body)) return _m;
+        const cleanBody = body.trim();
+        if (!cleanBody) return lead;
+        return `${lead}\n$$\n${cleanBody}\n$$\n\n`;
+      });
+
       out = out
         .split('\n')
         .map((line) => {
@@ -123,6 +148,54 @@ export function normalizeStudyMarkdown(input: string): string {
       return out.replace(/\n{3,}/g, '\n\n');
     })
     .join('');
+}
+
+interface HastLikeNode {
+  type?: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: HastLikeNode[];
+}
+
+/**
+ * Safe rehype plugin that converts literal `<br>` / `<br/>` breaks (often emitted
+ * inside GFM Markdown table cells) into real `<br />` elements without exposing raw HTML.
+ */
+export function rehypeLiteralBr() {
+  const walk = (node: HastLikeNode): void => {
+    if (!node.children || node.children.length === 0) return;
+    if (node.type === 'element' && (node.tagName === 'code' || node.tagName === 'pre')) {
+      return;
+    }
+
+    const nextChildren: HastLikeNode[] = [];
+    for (const child of node.children) {
+      if (child.type === 'raw' && typeof child.value === 'string' && /^\s*<br\s*\/?>\s*$/i.test(child.value)) {
+        nextChildren.push({ type: 'element', tagName: 'br', properties: {}, children: [] });
+        continue;
+      }
+      if (child.type === 'text' && typeof child.value === 'string' && /<br\s*\/?>/i.test(child.value)) {
+        const parts = child.value.split(/(<br\s*\/?>)/gi);
+        for (const part of parts) {
+          if (!part) continue;
+          if (/^<br\s*\/?>$/i.test(part)) {
+            nextChildren.push({ type: 'element', tagName: 'br', properties: {}, children: [] });
+          } else {
+            nextChildren.push({ type: 'text', value: part });
+          }
+        }
+        continue;
+      }
+      walk(child);
+      nextChildren.push(child);
+    }
+    node.children = nextChildren;
+  };
+
+  return (tree: HastLikeNode) => {
+    walk(tree);
+  };
 }
 
 function convertDiagramTokens(input: string): string {

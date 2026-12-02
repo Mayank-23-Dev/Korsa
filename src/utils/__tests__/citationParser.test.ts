@@ -1,5 +1,17 @@
+// @vitest-environment jsdom
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import { describe, it, expect } from 'vitest';
-import { decodeDiagramStudyUrl, parseMentorContent } from '../citationParser';
+import {
+  decodeDiagramStudyUrl,
+  normalizeStudyMarkdown,
+  parseMentorContent,
+  rehypeLiteralBr,
+} from '../citationParser';
 
 describe('citationParser', () => {
   it('extracts roadmap, standard answer cards, and clickable diagram links', () => {
@@ -68,5 +80,32 @@ A process transitions from Running to Blocked when waiting on I/O.
     const res3 = parseMentorContent(partialAns);
     expect(res3.standardAnswers).toEqual(['A semaphore is an integer variable']);
     expect(res3.cleanMarkdown).toContain('> [[STD_CARD_0]]');
+  });
+
+  it('heals inline $$\\begin{aligned}...\\end{aligned}$$ before headings and converts table <br> tags without KaTeX red bleed', () => {
+    const raw = `
+| Category | Mapped Areas |
+| --- | --- |
+| Behavioural | 1. Self-awareness<br>2. Career Motivation<br/>3. Adaptability |
+
+$$\\begin{aligned} \\text{Total Weight} &= 7\\% + 9\\% \\\\ &= 16\\% \\end{aligned}$$ ##### 1. Self-awareness (Weight: $7\\%$)
+**What it tests:** Genuine clarity.
+`;
+    const normalized = normalizeStudyMarkdown(raw);
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        {
+          remarkPlugins: [remarkGfm, remarkMath],
+          rehypePlugins: [rehypeLiteralBr, [rehypeKatex, { strict: false }]],
+        },
+        normalized,
+      ),
+    );
+
+    expect(html).not.toContain('katex-error');
+    expect(html).not.toContain('&lt;br&gt;');
+    expect(html).toContain('<br/>');
+    expect(html).toContain('<h5>1. Self-awareness');
   });
 });

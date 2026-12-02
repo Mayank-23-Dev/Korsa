@@ -583,3 +583,112 @@ export function buildFallbackEngagingScript(content: string): string {
     .join(' ');
   return `${intro} ${body}`.replace(/\s+/g, ' ').trim();
 }
+
+export interface DomSpeechSegment {
+  segmentIndex: number;
+  startWordIndex: number;
+  endWordIndex: number;
+  spokenText: string;
+  isHeading: boolean;
+}
+
+/**
+ * Merges short consecutive DOM sentences into <= maxChars chunks (and splits over-long
+ * sentences at word boundaries) to stay cleanly within Groq Orpheus per-request limits
+ * while preserving exact startWordIndex..endWordIndex DOM tracking.
+ */
+export function buildDomSpeechSegments(map: DomWordMap, maxChars = 185): DomSpeechSegment[] {
+  if (!map.words || map.words.length === 0) return [];
+  const segments: DomSpeechSegment[] = [];
+
+  let curStart = -1;
+  let curEnd = -1;
+  let curParts: string[] = [];
+  let curLen = 0;
+  let curHeading = false;
+
+  const flush = () => {
+    if (curStart < 0 || curEnd < curStart || curParts.length === 0) return;
+    segments.push({
+      segmentIndex: segments.length,
+      startWordIndex: curStart,
+      endWordIndex: curEnd,
+      spokenText: curParts.join(' ').replace(/\s+/g, ' ').trim(),
+      isHeading: curHeading,
+    });
+    curStart = -1;
+    curEnd = -1;
+    curParts = [];
+    curLen = 0;
+    curHeading = false;
+  };
+
+  for (const s of map.sentences) {
+    const sentWords = map.words.slice(s.startWordIndex, s.endWordIndex + 1);
+    if (sentWords.length === 0) continue;
+    const { spokenText } = prepareSpeakableSentence(sentWords);
+    if (!spokenText) continue;
+
+    const sentHeading = isHeadingWord(sentWords[0]);
+    const sep = curStart >= 0 && curParts.length > 0 && !/[.!?]$/.test(curParts[curParts.length - 1]) ? '. ' : ' ';
+    const candidateLen = curStart >= 0 ? curLen + sep.length + spokenText.length : spokenText.length;
+
+    if (curStart >= 0 && candidateLen <= maxChars && !sentHeading) {
+      if (sep === '. ') curParts[curParts.length - 1] += '.';
+      curParts.push(spokenText);
+      curEnd = s.endWordIndex;
+      curLen = curParts.join(' ').length;
+      continue;
+    }
+
+    flush();
+
+    if (spokenText.length <= maxChars) {
+      curStart = s.startWordIndex;
+      curEnd = s.endWordIndex;
+      curParts = [spokenText];
+      curLen = spokenText.length;
+      curHeading = sentHeading;
+      if (sentHeading) flush();
+      continue;
+    }
+
+    // Split an individual >maxChars sentence strictly along DOM word boundaries
+    let wordGroupStart = s.startWordIndex;
+    let groupParts: string[] = [];
+    let groupLen = 0;
+    for (let wi = s.startWordIndex; wi <= s.endWordIndex; wi++) {
+      const w = map.words[wi];
+      const wSpoken = normalizeSpokenWord(w.word);
+      if (!wSpoken) continue;
+      const nextLen = groupParts.length > 0 ? groupLen + 1 + wSpoken.length : wSpoken.length;
+      if (groupParts.length > 0 && nextLen > maxChars) {
+        segments.push({
+          segmentIndex: segments.length,
+          startWordIndex: wordGroupStart,
+          endWordIndex: wi - 1,
+          spokenText: groupParts.join(' ').trim(),
+          isHeading: sentHeading && wordGroupStart === s.startWordIndex,
+        });
+        wordGroupStart = wi;
+        groupParts = [wSpoken];
+        groupLen = wSpoken.length;
+      } else {
+        groupParts.push(wSpoken);
+        groupLen = nextLen;
+      }
+    }
+    if (groupParts.length > 0) {
+      segments.push({
+        segmentIndex: segments.length,
+        startWordIndex: wordGroupStart,
+        endWordIndex: s.endWordIndex,
+        spokenText: groupParts.join(' ').trim(),
+        isHeading: sentHeading && wordGroupStart === s.startWordIndex,
+      });
+    }
+  }
+
+  flush();
+  return segments;
+}

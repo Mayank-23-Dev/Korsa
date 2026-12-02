@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { StudyNoteItem } from '@/types/study';
 import { getStudyAPI } from '@/lib/studyApiClient';
-import { normalizeStudyMarkdown } from '@/utils/citationParser';
+import { normalizeStudyMarkdown, rehypeLiteralBr } from '@/utils/citationParser';
 
 interface NotesDrawerProps {
   isOpen: boolean;
@@ -302,7 +302,10 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
                     data-doubt-source={activeNote.title ? `Note: ${activeNote.title}` : 'Study Note'}
                     className="study-prose min-h-0 flex-1 overflow-y-auto p-4 text-sm leading-relaxed sm:p-6"
                   >
-                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm, remarkMath]}
+                      rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+                    >
                       {normalizeStudyMarkdown(activeNote.content || '*Nothing written yet.*')}
                     </ReactMarkdown>
                   </div>

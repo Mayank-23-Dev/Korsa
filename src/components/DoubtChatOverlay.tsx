@@ -17,7 +17,7 @@ import {
   Quote,
 } from 'lucide-react';
 import { getStudyAPI } from '@/lib/studyApiClient';
-import { normalizeStudyMarkdown } from '@/utils/citationParser';
+import { normalizeStudyMarkdown, rehypeLiteralBr } from '@/utils/citationParser';
 import type { AgyStreamPayload, ChatMessage } from '@/types/study';
 
 export interface DoubtTarget {
@@ -445,7 +445,10 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
 
                   {m.content ? (
                     <div className="study-prose text-xs sm:text-[13px]">
-                      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm, remarkMath]}
+                        rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+                      >
                         {normalizeStudyMarkdown(m.content)}
                       </ReactMarkdown>
                     </div>

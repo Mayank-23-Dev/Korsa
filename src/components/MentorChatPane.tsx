@@ -49,12 +49,10 @@ import { transcribeVoiceAudio } from '@/lib/aiStreamClient';
 import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
 import {
   alignCuesToDomWords,
+  buildDomSpeechSegments,
   buildDomWordMap,
   findWordIndexAtPoint,
-  findWordIndexForCharOffset,
-  isHeadingWord,
-  pickPreferredReadAloudVoice,
-  prepareSpeakableSentence,
+  type DomSpeechSegment,
   type DomWordMap,
 } from '@/utils/interactiveReadAloud';
 import type {
@@ -71,6 +69,7 @@ import type {
 import {
   decodeDiagramStudyUrl,
   parseMentorContent,
+  rehypeLiteralBr,
   type ParsedDiagramToken,
 } from '@/utils/citationParser';
 
@@ -209,6 +208,7 @@ interface ReadAloudController {
   jumpSentence: (delta: -1 | 1) => void;
   getReadState: () => 'idle' | 'playing' | 'paused';
   isOpen: () => boolean;
+  isEnabled: () => boolean;
 }
 
 interface CachedSentenceAudio {
@@ -219,13 +219,12 @@ interface CachedSentenceAudio {
 const READ_SPEED_OPTIONS = [0.85, 1, 1.2, 1.4, 1.75] as const;
 const TTS_VOICE_STORAGE_KEY = 'korsa_tts_voice';
 const PREFERRED_AI_VOICE_IDS = [
-  'edge:en-US-AndrewMultilingualNeural',
-  'edge:en-US-EmmaMultilingualNeural',
-  'gemini:Puck',
   'groq:troy',
-  'edge:en-IN-NeerjaExpressiveNeural',
-  'edge:en-US-AriaNeural',
-  'onecore:Microsoft Mark',
+  'groq:hannah',
+  'groq:daniel',
+  'groq:diana',
+  'groq:autumn',
+  'groq:austin',
 ];
 
 let nextStandardCardId = 1;
@@ -275,13 +274,19 @@ function ensureGlobalReadShortcuts(): void {
       targetEl?.closest('input, textarea, select, [contenteditable="true"]') !== null;
 
     const getTargetController = (): ReadAloudController | null => {
-      if (activeReadAloudController && activeReadAloudController.isOpen()) {
+      if (
+        activeReadAloudController &&
+        activeReadAloudController.isOpen() &&
+        activeReadAloudController.isEnabled()
+      ) {
         return activeReadAloudController;
       }
       for (let i = standardCardRegistry.length - 1; i >= 0; i--) {
-        if (standardCardRegistry[i].isOpen()) return standardCardRegistry[i];
+        if (standardCardRegistry[i].isOpen() && standardCardRegistry[i].isEnabled()) {
+          return standardCardRegistry[i];
+        }
       }
-      return standardCardRegistry[standardCardRegistry.length - 1] || null;
+      return standardCardRegistry.find((c) => c.isEnabled()) || null;
     };
 
     // Alt+P -> Global Play / Pause for Read Aloud
@@ -366,6 +371,7 @@ const StandardAnswerCard: React.FC<{
   const [engagingScript, setEngagingScript] = useState<string | null>(null);
   const [engagingEngine, setEngagingEngine] = useState<string>('');
   const [isGeneratingStory, setIsGeneratingStory] = useState(false);
+  const [ttsError, setTtsError] = useState<string | null>(null);
   const [wordHighlightRect, setWordHighlightRect] = useState<{
     left: number;
     top: number;
@@ -377,13 +383,13 @@ const StandardAnswerCard: React.FC<{
   const proseBodyRef = useRef<HTMLDivElement | null>(null);
   const storyBodyRef = useRef<HTMLDivElement | null>(null);
   const wordMapRef = useRef<DomWordMap | null>(null);
+  const segmentsRef = useRef<DomSpeechSegment[]>([]);
   const playTokenRef = useRef(0);
   const startTimerRef = useRef<number | null>(null);
-  const fallbackTimerRef = useRef<number | null>(null);
   const syncRafRef = useRef<number | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const sentenceCacheRef = useRef<Map<string, Promise<CachedSentenceAudio | null>>>(new Map());
+  const sentenceCacheRef = useRef<Map<string, Promise<CachedSentenceAudio | { error: string }>>>(new Map());
   const wavUrlsRef = useRef<Set<string>>(new Set());
   const currentSentenceIdxRef = useRef<number>(-1);
   const currentWordCuesRef = useRef<number[]>([]);
@@ -403,23 +409,35 @@ const StandardAnswerCard: React.FC<{
   const selectedVoiceRef = useRef(selectedVoice);
   selectedVoiceRef.current = selectedVoice;
 
-  const isNativeDesktopTts = isElectronDesktop();
-  const hasModelTts = isNativeDesktopTts || nativeVoices.length > 0;
-  const hasModelTtsRef = useRef(hasModelTts);
-  hasModelTtsRef.current = hasModelTts;
+  // Read Aloud & Interesting Story are strictly active only when a Groq key is configured
+  const hasGroqTts = nativeVoices.length > 0;
+  const hasModelTtsRef = useRef(hasGroqTts);
+  hasModelTtsRef.current = hasGroqTts;
 
-  // Load Neural AI & configured TTS voices (Edge Neural, Gemini TTS, Groq Orpheus, Offline)
+  // Load Groq Orpheus voices on mount and refresh whenever AI Keys are saved
   useEffect(() => {
     let alive = true;
-    void fetchAvailableTtsVoices().then((voices) => {
-      if (!alive || voices.length === 0) return;
-      setNativeVoices(voices);
-      setSelectedVoice((prev) =>
-        prev && voices.some((v) => v.id === prev) ? prev : chooseDefaultTtsVoice(voices),
-      );
-    });
+    const loadVoices = () => {
+      void fetchAvailableTtsVoices().then((voices) => {
+        if (!alive) return;
+        setNativeVoices(voices);
+        if (voices.length === 0) {
+          setSelectedVoice('');
+          if (readStateRef.current !== 'idle') {
+            stopReadingRef.current();
+          }
+          return;
+        }
+        setSelectedVoice((prev) =>
+          prev && voices.some((v) => v.id === prev) ? prev : chooseDefaultTtsVoice(voices),
+        );
+      });
+    };
+    loadVoices();
+    window.addEventListener('korsa-ai-config-changed', loadVoices);
     return () => {
       alive = false;
+      window.removeEventListener('korsa-ai-config-changed', loadVoices);
     };
   }, []);
 
@@ -521,39 +539,42 @@ const StandardAnswerCard: React.FC<{
     }
   };
 
-  const getOrSynthesizeSentence = (
-    sentIdx: number,
-    voiceName: string
-  ): Promise<CachedSentenceAudio | null> => {
+  const getOrSynthesizeSegment = (
+    segIdx: number,
+    voiceName: string,
+  ): Promise<CachedSentenceAudio | { error: string }> => {
     const map = wordMapRef.current;
-    if (!map || sentIdx < 0 || sentIdx >= map.sentences.length) {
-      return Promise.resolve(null);
+    const seg = segmentsRef.current[segIdx];
+    if (!map || !seg || !seg.spokenText) {
+      return Promise.resolve({ error: 'Nothing to read' });
     }
-    const sentence = map.sentences[sentIdx];
-    const sentWords = map.words.slice(sentence.startWordIndex, sentence.endWordIndex + 1);
-    const { spokenText } = prepareSpeakableSentence(sentWords);
-    if (!spokenText) return Promise.resolve(null);
-
-    const cacheKey = `${voiceName || 'default'}::${storyModeRef.current ? 'story' : 'exact'}::${sentIdx}::${spokenText}`;
+    const segWords = map.words.slice(seg.startWordIndex, seg.endWordIndex + 1);
+    const cacheKey = `${voiceName || 'groq:troy'}::${storyModeRef.current ? 'story' : 'exact'}::${segIdx}::${seg.spokenText}`;
     const existing = sentenceCacheRef.current.get(cacheKey);
     if (existing) return existing;
 
     const promise = getStudyAPI()
       .tts.speak({
-        text: spokenText,
-        voice: voiceName || undefined,
-        isHeading: isHeadingWord(sentWords[0]),
+        text: seg.spokenText,
+        voice: voiceName || 'groq:troy',
+        isHeading: seg.isHeading,
         styleMode: storyModeRef.current ? 'engaging' : 'exact',
       })
-      .then((res): CachedSentenceAudio | null => {
+      .then((res): CachedSentenceAudio | { error: string } => {
         const payload = res.audioBase64 || res.wavBase64;
-        if (!res.ok || !payload) return null;
+        if (!res.ok || !payload) {
+          sentenceCacheRef.current.delete(cacheKey);
+          return { error: res.error || 'Groq Orpheus TTS error' };
+        }
         const audioUrl = base64ToAudioObjectUrl(payload, res.mimeType || 'audio/wav');
         wavUrlsRef.current.add(audioUrl);
-        const wordCuesMs = alignCuesToDomWords(sentWords, res.cues || []);
+        const wordCuesMs = alignCuesToDomWords(segWords, res.cues || []);
         return { audioUrl, wordCuesMs };
       })
-      .catch(() => null);
+      .catch((err) => {
+        sentenceCacheRef.current.delete(cacheKey);
+        return { error: err instanceof Error ? err.message : 'Groq TTS request failed' };
+      });
 
     sentenceCacheRef.current.set(cacheKey, promise);
     return promise;
@@ -563,20 +584,12 @@ const StandardAnswerCard: React.FC<{
     playTokenRef.current += 1;
     pausedByJumpRef.current = false;
     setIsBuffering(false);
+    setTtsError(null);
     if (startTimerRef.current !== null) {
       window.clearTimeout(startTimerRef.current);
       startTimerRef.current = null;
     }
-    if (fallbackTimerRef.current !== null) {
-      window.clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
     stopNativeAudioElement();
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // ignore
-    }
     if (activeReadAloudController?.id === cardIdRef.current) {
       activeReadAloudController = null;
     }
@@ -588,160 +601,49 @@ const StandardAnswerCard: React.FC<{
   const stopReadingRef = useRef(stopReading);
   stopReadingRef.current = stopReading;
 
-  const startWebSpeechSlice = (startIdx: number, rateOverride: number, token: number) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      stopReadingRef.current();
-      return;
-    }
-
-    const speakSentenceSlice = (wordIdx: number) => {
-      if (token !== playTokenRef.current) return;
-      const curMap = wordMapRef.current;
-      if (!curMap || wordIdx < 0 || wordIdx >= curMap.words.length) {
-        stopReadingRef.current();
-        return;
-      }
-
-      const startWord = curMap.words[wordIdx];
-      const sentence = curMap.sentences[startWord.sentenceIndex];
-      if (!sentence) {
-        stopReadingRef.current();
-        return;
-      }
-
-      const sliceWords = curMap.words.slice(wordIdx, sentence.endWordIndex + 1);
-      const { spokenText } = prepareSpeakableSentence(sliceWords);
-      if (!spokenText) {
-        speakSentenceSlice(sentence.endWordIndex + 1);
-        return;
-      }
-
-      const utter = new SpeechSynthesisUtterance(spokenText);
-      const preferredVoice = pickPreferredReadAloudVoice();
-      if (preferredVoice) utter.voice = preferredVoice;
-      utter.lang = preferredVoice?.lang || 'en-US';
-      utter.rate = rateOverride;
-      if (isHeadingWord(startWord)) {
-        utter.pitch = 1.05;
-      }
-
-      let gotRealBoundary = false;
-      let estCursor = 0;
-
-      const scheduleEstimatedStep = (delayMs: number) => {
-        if (fallbackTimerRef.current !== null) {
-          window.clearTimeout(fallbackTimerRef.current);
-        }
-        fallbackTimerRef.current = window.setTimeout(() => {
-          if (token !== playTokenRef.current || gotRealBoundary) return;
-          if (readStateRef.current !== 'playing') return;
-          estCursor += 1;
-          if (estCursor < sliceWords.length) {
-            const w = sliceWords[estCursor];
-            setActiveWordIndex(w.index);
-            applyVisualWordHighlight(w.index);
-            const charMs = Math.max(150, Math.min(580, (w.word.length * 56 + 75) / rateOverride));
-            scheduleEstimatedStep(charMs);
-          }
-        }, delayMs);
-      };
-
-      utter.onstart = () => {
-        if (token !== playTokenRef.current) return;
-        setActiveWordIndex(startWord.index);
-        applyVisualWordHighlight(startWord.index);
-        const firstWordDur = Math.max(240, (startWord.word.length * 58 + 90) / rateOverride);
-        scheduleEstimatedStep(firstWordDur);
-      };
-
-      utter.onboundary = (ev) => {
-        if (token !== playTokenRef.current) return;
-        if (ev.name && ev.name !== 'word') return;
-        gotRealBoundary = true;
-        if (fallbackTimerRef.current !== null) {
-          window.clearTimeout(fallbackTimerRef.current);
-          fallbackTimerRef.current = null;
-        }
-        const rawSlice = sliceWords.map((w) => w.word).join(' ');
-        const matchedIdx = findWordIndexForCharOffset(
-          sliceWords,
-          sliceWords[0]?.speechStart ?? 0,
-          Math.min(rawSlice.length, ev.charIndex ?? 0)
-        );
-        if (matchedIdx >= 0) {
-          setActiveWordIndex(matchedIdx);
-          applyVisualWordHighlight(matchedIdx);
-        }
-      };
-
-      utter.onend = () => {
-        if (token !== playTokenRef.current) return;
-        if (fallbackTimerRef.current !== null) {
-          window.clearTimeout(fallbackTimerRef.current);
-          fallbackTimerRef.current = null;
-        }
-        const nextWordIdx = sentence.endWordIndex + 1;
-        if (nextWordIdx < curMap.words.length) {
-          speakSentenceSlice(nextWordIdx);
-        } else {
-          stopReadingRef.current();
-        }
-      };
-
-      utter.onerror = (ev) => {
-        if (token !== playTokenRef.current) return;
-        if (ev.error === 'canceled' || ev.error === 'interrupted') return;
-        stopReadingRef.current();
-      };
-
-      window.speechSynthesis.speak(utter);
-    };
-
-    startTimerRef.current = window.setTimeout(() => {
-      speakSentenceSlice(startIdx);
-    }, 30);
-  };
-
   const speakFromWordIndex = (
     startIdx: number,
     rateOverride?: number,
     voiceOverride?: string,
     forStoryOverride?: boolean,
   ) => {
+    if (!hasModelTtsRef.current) return;
     const bodyEl = getActiveBodyEl(forStoryOverride);
     if (!bodyEl) return;
 
     const map = buildDomWordMap(bodyEl);
     wordMapRef.current = map;
+    const segments = buildDomSpeechSegments(map, 185);
+    segmentsRef.current = segments;
     setTotalWords(map.words.length);
-    if (map.words.length === 0) return;
+    if (map.words.length === 0 || segments.length === 0) return;
 
     const clampedIdx = Math.max(0, Math.min(startIdx, map.words.length - 1));
     const effectiveRate = rateOverride ?? rateRef.current;
     const effectiveVoice = voiceOverride ?? selectedVoiceRef.current;
-    const targetWord = map.words[clampedIdx];
-    const targetSentIdx = targetWord.sentenceIndex;
-    const targetSentence = map.sentences[targetSentIdx];
-    if (!targetSentence) return;
+    const targetSeg =
+      segments.find((s) => clampedIdx >= s.startWordIndex && clampedIdx <= s.endWordIndex) ||
+      segments[0];
+    if (!targetSeg) return;
 
     // Register this card as the active global Read Aloud controller
     if (activeReadAloudController && activeReadAloudController.id !== cardIdRef.current) {
       activeReadAloudController.stop();
     }
     activeReadAloudController = controllerRef.current;
+    setTtsError(null);
 
-    // Fast 0ms seek inside already-loaded model audio on the same sentence!
+    // Fast 0ms seek inside already-loaded Groq Orpheus WAV on the same batched segment!
     if (
-      hasModelTtsRef.current &&
       !voiceOverride &&
       forStoryOverride === undefined &&
       audioRef.current &&
-      currentSentenceIdxRef.current === targetSentIdx &&
+      currentSentenceIdxRef.current === targetSeg.segmentIndex &&
       currentWordCuesRef.current.length > 0 &&
       readStateRef.current !== 'idle'
     ) {
       pausedByJumpRef.current = false;
-      const localIdx = Math.max(0, clampedIdx - targetSentence.startWordIndex);
+      const localIdx = Math.max(0, clampedIdx - targetSeg.startWordIndex);
       const targetSec = Math.max(0, (currentWordCuesRef.current[localIdx] ?? 0) / 1000);
       try {
         audioRef.current.currentTime = targetSec;
@@ -762,64 +664,44 @@ const StandardAnswerCard: React.FC<{
       window.clearTimeout(startTimerRef.current);
       startTimerRef.current = null;
     }
-    if (fallbackTimerRef.current !== null) {
-      window.clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
     stopNativeAudioElement();
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // ignore
-    }
 
     setReadState('playing');
     setActiveWordIndex(clampedIdx);
     applyVisualWordHighlight(clampedIdx);
 
-    if (!hasModelTtsRef.current) {
-      startWebSpeechSlice(clampedIdx, effectiveRate, token);
-      return;
-    }
-
-    const playNativeSentence = async (sentIdx: number, entryWordIdx: number) => {
+    const playGroqSegment = async (segIdx: number, entryWordIdx: number) => {
       if (token !== playTokenRef.current) return;
       const curMap = wordMapRef.current;
-      if (!curMap || sentIdx < 0 || sentIdx >= curMap.sentences.length) {
+      const curSeg = segmentsRef.current[segIdx];
+      if (!curMap || !curSeg) {
         stopReadingRef.current();
         return;
       }
 
-      const sentence = curMap.sentences[sentIdx];
-      const sentWords = curMap.words.slice(sentence.startWordIndex, sentence.endWordIndex + 1);
-      if (sentWords.length === 0) {
-        void playNativeSentence(sentIdx + 1, sentence.endWordIndex + 1);
-        return;
-      }
-
       setIsBuffering(true);
-      const cached = await getOrSynthesizeSentence(sentIdx, effectiveVoice);
+      const cached = await getOrSynthesizeSegment(segIdx, effectiveVoice);
       if (token !== playTokenRef.current) return;
       setIsBuffering(false);
 
-      if (!cached) {
-        // Seamless fallback to Web Speech if native synthesis fails or is unavailable
-        startWebSpeechSlice(entryWordIdx, effectiveRate, token);
+      if ('error' in cached) {
+        setTtsError(cached.error);
+        setReadState('paused');
         return;
       }
 
-      // Immediately prefetch next sentence in parallel for zero-gap transitions
-      if (sentIdx + 1 < curMap.sentences.length) {
-        void getOrSynthesizeSentence(sentIdx + 1, effectiveVoice);
+      // Conservatively prefetch only the immediate next <=185-char segment while playing
+      if (segIdx + 1 < segmentsRef.current.length) {
+        void getOrSynthesizeSegment(segIdx + 1, effectiveVoice);
       }
 
       const audio = new Audio(cached.audioUrl);
       audioRef.current = audio;
-      currentSentenceIdxRef.current = sentIdx;
+      currentSentenceIdxRef.current = segIdx;
       currentWordCuesRef.current = cached.wordCuesMs;
       audio.playbackRate = rateRef.current;
 
-      const localStartIdx = Math.max(0, entryWordIdx - sentence.startWordIndex);
+      const localStartIdx = Math.max(0, entryWordIdx - curSeg.startWordIndex);
       const initialSeekSec = Math.max(0, (cached.wordCuesMs[localStartIdx] ?? 0) / 1000);
 
       let lastPaintedIdx = -1;
@@ -836,7 +718,7 @@ const StandardAnswerCard: React.FC<{
               break;
             }
           }
-          const globalIdx = sentence.startWordIndex + matchedLocal;
+          const globalIdx = curSeg.startWordIndex + matchedLocal;
           if (globalIdx !== lastPaintedIdx && globalIdx < curMap.words.length) {
             lastPaintedIdx = globalIdx;
             setActiveWordIndex(globalIdx);
@@ -849,9 +731,9 @@ const StandardAnswerCard: React.FC<{
       audio.onended = () => {
         if (token !== playTokenRef.current || audioRef.current !== audio) return;
         stopRafSync();
-        const nextSentIdx = sentIdx + 1;
-        if (nextSentIdx < curMap.sentences.length) {
-          void playNativeSentence(nextSentIdx, curMap.sentences[nextSentIdx].startWordIndex);
+        const nextSegIdx = segIdx + 1;
+        if (nextSegIdx < segmentsRef.current.length) {
+          void playGroqSegment(nextSegIdx, segmentsRef.current[nextSegIdx].startWordIndex);
         } else {
           stopReadingRef.current();
         }
@@ -860,7 +742,8 @@ const StandardAnswerCard: React.FC<{
       audio.onerror = () => {
         if (token !== playTokenRef.current) return;
         stopRafSync();
-        stopReadingRef.current();
+        setTtsError('Audio playback failed cleanly.');
+        setReadState('paused');
       };
 
       const startPlayback = async () => {
@@ -879,7 +762,7 @@ const StandardAnswerCard: React.FC<{
           syncRafRef.current = window.requestAnimationFrame(syncHighlightFrame);
         } catch {
           if (token === playTokenRef.current) {
-            stopReadingRef.current();
+            setReadState('paused');
           }
         }
       };
@@ -891,14 +774,15 @@ const StandardAnswerCard: React.FC<{
       }
     };
 
-    void playNativeSentence(targetSentIdx, clampedIdx);
+    void playGroqSegment(targetSeg.segmentIndex, clampedIdx);
   };
 
   const togglePlayPause = () => {
+    if (!hasModelTtsRef.current) return;
     if (!openRef.current) setOpen(true);
 
     if (readStateRef.current === 'playing') {
-      if (hasModelTtsRef.current && audioRef.current) {
+      if (audioRef.current) {
         try {
           audioRef.current.pause();
         } catch {
@@ -909,39 +793,30 @@ const StandardAnswerCard: React.FC<{
         setReadState('paused');
         return;
       }
-
       playTokenRef.current += 1;
-      if (fallbackTimerRef.current !== null) {
-        window.clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
-      }
-      try {
-        window.speechSynthesis?.cancel();
-      } catch {
-        // ignore
-      }
+      setIsBuffering(false);
       setReadState('paused');
       return;
     }
 
     if (readStateRef.current === 'paused') {
       if (
-        hasModelTtsRef.current &&
         audioRef.current &&
         !pausedByJumpRef.current &&
         currentSentenceIdxRef.current >= 0
       ) {
         try {
+          setTtsError(null);
           audioRef.current.playbackRate = rateRef.current;
           setReadState('playing');
           void audioRef.current.play();
           const curAudio = audioRef.current;
-          const sentIdx = currentSentenceIdxRef.current;
+          const segIdx = currentSentenceIdxRef.current;
           const cues = currentWordCuesRef.current;
           const token = playTokenRef.current;
           const curMap = wordMapRef.current;
-          const sentence = curMap?.sentences[sentIdx];
-          if (curMap && sentence) {
+          const seg = segmentsRef.current[segIdx];
+          if (curMap && seg) {
             let lastPaintedIdx = activeWordRef.current;
             const resumeTick = () => {
               if (token !== playTokenRef.current || audioRef.current !== curAudio) return;
@@ -952,7 +827,7 @@ const StandardAnswerCard: React.FC<{
                   if (cues[i] <= nowMs + 28) matchedLocal = i;
                   else break;
                 }
-                const globalIdx = sentence.startWordIndex + matchedLocal;
+                const globalIdx = seg.startWordIndex + matchedLocal;
                 if (globalIdx !== lastPaintedIdx && globalIdx < curMap.words.length) {
                   lastPaintedIdx = globalIdx;
                   setActiveWordIndex(globalIdx);
@@ -1015,6 +890,7 @@ const StandardAnswerCard: React.FC<{
   };
 
   const toggleInterestingMode = async () => {
+    if (!hasModelTtsRef.current) return;
     if (!openRef.current) setOpen(true);
     if (storyModeRef.current) {
       if (readStateRef.current !== 'idle') stopReadingRef.current();
@@ -1026,6 +902,7 @@ const StandardAnswerCard: React.FC<{
     if (readStateRef.current !== 'idle') stopReadingRef.current();
     storyModeRef.current = true;
     setStoryMode(true);
+    setTtsError(null);
 
     if (engagingScript) {
       window.setTimeout(() => {
@@ -1045,6 +922,8 @@ const StandardAnswerCard: React.FC<{
             speakFromWordIndex(0, rateRef.current, selectedVoiceRef.current, true);
           }
         }, 60);
+      } else if (res.error) {
+        setTtsError(res.error);
       }
     } finally {
       setIsGeneratingStory(false);
@@ -1066,6 +945,7 @@ const StandardAnswerCard: React.FC<{
   };
 
   const handleBodyClick = (forStory: boolean, e: React.MouseEvent<HTMLDivElement>) => {
+    if (!hasModelTtsRef.current) return;
     const isCtrlSeek = e.ctrlKey || e.metaKey;
     if (!isCtrlSeek && !tapJumpMode) return;
     if (!isCtrlSeek) {
@@ -1109,12 +989,14 @@ const StandardAnswerCard: React.FC<{
     jumpSentence: (d) => jumpSentence(d),
     getReadState: () => readStateRef.current,
     isOpen: () => openRef.current,
+    isEnabled: () => hasModelTtsRef.current,
   });
   controllerRef.current.togglePlayPause = togglePlayPause;
   controllerRef.current.stop = () => stopReadingRef.current();
   controllerRef.current.jumpSentence = jumpSentence;
   controllerRef.current.getReadState = () => readStateRef.current;
   controllerRef.current.isOpen = () => openRef.current;
+  controllerRef.current.isEnabled = () => hasModelTtsRef.current;
 
   // Register this card for global Play/Pause (Alt+P / Space) & Stop (Alt+S / Esc) shortcuts
   useEffect(() => {
@@ -1169,8 +1051,7 @@ const StandardAnswerCard: React.FC<{
     }
   }, [open]);
 
-  const canReadAloud =
-    hasModelTts || (typeof window !== 'undefined' && 'speechSynthesis' in window);
+  const canReadAloud = hasGroqTts;
   const pctRead =
     totalWords > 0 && activeWordIndex >= 0
       ? Math.min(100, Math.round(((activeWordIndex + 1) / totalWords) * 100))
@@ -1285,7 +1166,7 @@ const StandardAnswerCard: React.FC<{
         </div>
       </div>
 
-      {open && readState !== 'idle' && (
+      {open && (readState !== 'idle' || ttsError) && canReadAloud && (
         <div
           data-no-read="true"
           className="flex flex-wrap items-center justify-between gap-2 border-b border-[#10b981]/20 bg-[#0b1312]/95 px-3.5 py-1.5 text-[11px] text-[#d4d4d8]"
@@ -1375,6 +1256,11 @@ const StandardAnswerCard: React.FC<{
           </div>
 
           <div className="flex items-center gap-2">
+            {ttsError && (
+              <span className="max-w-[260px] truncate rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300" title={ttsError}>
+                {ttsError}
+              </span>
+            )}
             <span className="hidden text-[10px] text-[#9ca3af] md:inline">
               Ctrl+Click word · Space/Alt+P Pause · Esc/Alt+S Stop
             </span>
@@ -1449,7 +1335,7 @@ const StandardAnswerCard: React.FC<{
           <div className="relative z-10">
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
-              rehypePlugins={[rehypeKatex]}
+              rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
               urlTransform={(url) => url}
               components={markdownComponents}
             >
@@ -2247,7 +2133,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             <div key={`md-${i}`} className="study-prose">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm, remarkMath]}
-                rehypePlugins={[rehypeKatex]}
+                rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
                 urlTransform={(url) => url}
                 components={markdownComponents}
               >
