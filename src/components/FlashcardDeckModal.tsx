@@ -195,7 +195,7 @@ export const FlashcardDeckModal: React.FC<FlashcardDeckModalProps> = ({
         )}
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {showAdd ? (
             <form onSubmit={handleAddCard} className="space-y-3 rounded-2xl border border-white/[0.08] bg-white/[0.025] p-4">
               <input

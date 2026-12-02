@@ -18,6 +18,7 @@ import {
   X,
   Globe,
   RefreshCw,
+  BookOpenCheck,
 } from 'lucide-react';
 import type { SourceIndex, StudyTopicNode, TopicStatus } from '@/types/study';
 import {
@@ -48,6 +49,7 @@ interface TopicRoadmapPanelProps {
   onChangeRoadmapScope: (scope: 'thread' | 'global') => void;
   onSyncFromGlobal: () => void;
   onSelectTopic: (node: StudyTopicNode) => void;
+  onRequestStandardAnswer: (node: StudyTopicNode) => void;
   onCycleStatus: (topicId: string) => void;
   onUpdateRoadmap: (nextRoadmap: StudyTopicNode[]) => Promise<void>;
   onRequestBreakdown: () => void;
@@ -77,6 +79,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
   onChangeRoadmapScope,
   onSyncFromGlobal,
   onSelectTopic,
+  onRequestStandardAnswer,
   onCycleStatus,
   onUpdateRoadmap,
   onRequestBreakdown,
@@ -233,7 +236,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
             type="button"
             onClick={() => onCycleStatus(node.id)}
             className="shrink-0 rounded p-0.5 hover:bg-[#27272a]"
-            title={`Status: ${node.status} (click to cycle)`}
+            title={`Status: ${node.status} (click to cycle • Active marks parent hierarchy • Derived marks full subtree)`}
           >
             {renderStatusIcon(node.status)}
           </button>
@@ -280,57 +283,71 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
             </button>
           )}
 
-          {/* Hover CRUD & Study Actions */}
+          {/* Always-accessible Standard Answer button + Hover CRUD actions */}
           {!isEditing && (
-            <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex">
-              {node.level !== 'subsubtopic' && (
+            <div className="flex shrink-0 items-center gap-0.5">
+              <div className="hidden items-center gap-0.5 group-hover:inline-flex">
+                {node.level !== 'subsubtopic' && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onChangeExpandedTopicIds(Array.from(new Set([...expandedTopicIds, node.id])));
+                      setAddingParentId(node.id);
+                      setAddDraft('');
+                    }}
+                    className="rounded p-1 text-[#71717a] hover:bg-[#27272a] hover:text-[#38bdf8]"
+                    title="Add sub-topic"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onChangeExpandedTopicIds(Array.from(new Set([...expandedTopicIds, node.id])));
-                    setAddingParentId(node.id);
-                    setAddDraft('');
+                    setEditingId(node.id);
+                    setEditDraft(node.title);
                   }}
                   className="rounded p-1 text-[#71717a] hover:bg-[#27272a] hover:text-[#38bdf8]"
-                  title="Add sub-topic"
+                  title="Edit topic title"
                 >
-                  <Plus className="h-3 w-3" />
+                  <Pencil className="h-2.5 w-2.5" />
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateRoadmap(removeTopicFromTree(roadmap, node.id));
+                  }}
+                  className="rounded p-1 text-[#71717a] hover:bg-red-500/15 hover:text-red-400"
+                  title="Remove from roadmap"
+                >
+                  <Trash2 className="h-2.5 w-2.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectTopic(node);
+                  }}
+                  className="rounded bg-[#27272a] p-1 text-[#38bdf8] hover:bg-[#38bdf8] hover:text-[#08080a]"
+                  title="Revise this section following the Roadmap"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setEditingId(node.id);
-                  setEditDraft(node.title);
+                  onRequestStandardAnswer(node);
                 }}
-                className="rounded p-1 text-[#71717a] hover:bg-[#27272a] hover:text-[#38bdf8]"
-                title="Edit topic title"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg border border-[#10b981]/30 bg-[#10b981]/10 px-1.5 text-[10px] font-semibold text-[#34d399] transition hover:border-[#10b981]/60 hover:bg-[#10b981]/20 active:scale-[0.96]"
+                title={`Get Standard Textbook & Exam Answer for ${node.level}: "${node.title}"`}
               >
-                <Pencil className="h-2.5 w-2.5" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onUpdateRoadmap(removeTopicFromTree(roadmap, node.id));
-                }}
-                className="rounded p-1 text-[#71717a] hover:bg-red-500/15 hover:text-red-400"
-                title="Remove from roadmap"
-              >
-                <Trash2 className="h-2.5 w-2.5" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectTopic(node);
-                }}
-                className="rounded bg-[#27272a] p-1 text-[#38bdf8] hover:bg-[#38bdf8] hover:text-[#08080a]"
-                title="Revise this topic with Socratic Mentor"
-              >
-                <Play className="h-2.5 w-2.5" />
+                <BookOpenCheck className="h-3 w-3" />
+                <span className="hidden sm:inline">Std</span>
               </button>
             </div>
           )}
@@ -377,7 +394,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
   return (
     <aside
       style={width ? ({ '--panel-w': `${width}px` } as React.CSSProperties) : undefined}
-      className="animate-slide-right relative z-10 flex h-full shrink-0 flex-col border-l border-white/[0.08] bg-[#121317]/92 backdrop-blur-xl max-md:fixed max-md:inset-y-[52px] max-md:right-0 max-md:z-40 max-md:w-[86vw] max-md:max-w-[336px] max-md:shadow-2xl md:w-[var(--panel-w,328px)]"
+      className="animate-slide-right relative z-10 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-l border-white/[0.08] bg-[#121317]/92 backdrop-blur-xl md:w-[var(--panel-w,328px)]"
     >
       {/* Header */}
       <div className="border-b border-white/[0.07] px-4 py-3.5">
@@ -504,7 +521,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
       </div>
 
       {/* Main Roadmap Tree */}
-      <div className="flex-1 overflow-y-auto p-3.5">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
         {addingParentId === 'ROOT' && (
           <div className="mb-2 flex items-center gap-1 rounded-lg border border-[#38bdf8]/50 bg-[#08080a] px-2 py-1.5">
             <input

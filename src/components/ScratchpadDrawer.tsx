@@ -8,6 +8,7 @@ import {
   Send,
   Plus,
 } from 'lucide-react';
+import { getStudyAPI } from '@/lib/studyApiClient';
 
 interface ScratchpadDrawerProps {
   isOpen: boolean;
@@ -92,9 +93,9 @@ export const ScratchpadDrawer: React.FC<ScratchpadDrawerProps> = ({
 
   const handleSendSketch = async () => {
     const canvas = canvasRef.current;
-    if (!canvas || !window.studyAPI) return;
+    if (!canvas) return;
     const dataUrl = canvas.toDataURL('image/png');
-    const savedPath = await window.studyAPI.fs.saveScratchpadPng(dataUrl);
+    const savedPath = await getStudyAPI().fs.saveScratchpadPng(dataUrl);
     const extra = note.trim() ? `\nMy explanation: ${note.trim()}` : '';
     onSendToMentor(
       `I sketched my derivation/diagram attempt here: "${savedPath}". Please inspect that image file and check my work using Socratic hints (do not spoil the whole solution unless I got it right!).${extra}`,
@@ -162,7 +163,7 @@ export const ScratchpadDrawer: React.FC<ScratchpadDrawerProps> = ({
           </button>
         </header>
 
-        <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-5">
           {tab === 'sketch' ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">

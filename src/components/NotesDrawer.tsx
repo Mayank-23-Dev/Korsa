@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import {
+  ArrowLeft,
   NotebookPen,
   Plus,
   Search,
@@ -16,6 +17,8 @@ import {
   Download,
 } from 'lucide-react';
 import type { StudyNoteItem } from '@/types/study';
+import { getStudyAPI } from '@/lib/studyApiClient';
+import { normalizeStudyMarkdown } from '@/utils/citationParser';
 
 interface NotesDrawerProps {
   isOpen: boolean;
@@ -35,6 +38,7 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
   onUpdateNotes,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileShowEditor, setMobileShowEditor] = useState(false);
   const [query, setQuery] = useState('');
   const [previewMode, setPreviewMode] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -72,6 +76,7 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
     };
     onUpdateNotes([created, ...notes]);
     setSelectedId(created.id);
+    setMobileShowEditor(true);
     setPreviewMode(false);
   };
 
@@ -103,10 +108,10 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
   };
 
   const handleExportNote = async () => {
-    if (!activeNote || !window.studyAPI) return;
+    if (!activeNote) return;
     const safeTitle = (activeNote.title || 'study_note').replace(/[^a-z0-9_-]+/gi, '_');
     const md = `# ${activeNote.title}\n${activeNote.topicTitle ? `_Topic: ${activeNote.topicTitle}_\n\n` : '\n'}${activeNote.content}\n`;
-    await window.studyAPI.fs.saveMarkdownExport(`${safeTitle}.md`, md);
+    await getStudyAPI().fs.saveMarkdownExport(`${safeTitle}.md`, md);
   };
 
   return (
@@ -144,7 +149,11 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           {/* Left Notes List */}
-          <aside className="flex max-h-52 w-full shrink-0 flex-col border-b border-white/[0.07] bg-[#101115]/90 p-3.5 md:max-h-none md:w-72 md:border-b-0 md:border-r">
+          <aside
+            className={`w-full shrink-0 flex-col overflow-hidden border-b border-white/[0.07] bg-[#101115]/90 p-3.5 md:flex md:w-72 md:border-b-0 md:border-r ${
+              mobileShowEditor && activeNote ? 'hidden' : 'flex min-h-0 flex-1 md:flex-none'
+            }`}
+          >
             <button
               type="button"
               onClick={handleCreateNote}
@@ -164,7 +173,7 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
               />
             </div>
 
-            <div className="flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
               {filteredNotes.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-white/[0.08] bg-white/[0.02] p-4 text-center text-xs leading-relaxed text-[#71717a]">
                   No notes yet. Click <strong className="text-stone-200">Write New Note</strong> or use{' '}
@@ -176,7 +185,10 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
                   return (
                     <div
                       key={note.id}
-                      onClick={() => setSelectedId(note.id)}
+                      onClick={() => {
+                        setSelectedId(note.id);
+                        setMobileShowEditor(true);
+                      }}
                       className={`group cursor-pointer rounded-xl border p-3 transition ${
                         isSel
                           ? 'border-white/[0.14] bg-gradient-to-b from-white/[0.09] to-white/[0.03] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
@@ -215,10 +227,22 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
           </aside>
 
           {/* Right Editor / Preview */}
-          <div className="flex min-w-0 flex-1 flex-col bg-[#121317]">
+          <div
+            className={`min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#121317] md:flex ${
+              mobileShowEditor || !activeNote ? 'flex' : 'hidden'
+            }`}
+          >
             {activeNote ? (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] bg-[#14161b]/65 px-5 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#14161b]/65 px-3.5 py-2.5 sm:px-5 sm:py-3">
+                  <button
+                    type="button"
+                    onClick={() => setMobileShowEditor(false)}
+                    className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 md:hidden"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>All Notes</span>
+                  </button>
                   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                     <input
                       value={activeNote.title}
@@ -274,9 +298,12 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
                 </div>
 
                 {previewMode ? (
-                  <div className="study-prose flex-1 overflow-y-auto p-6 text-sm leading-relaxed">
+                  <div
+                    data-doubt-source={activeNote.title ? `Note: ${activeNote.title}` : 'Study Note'}
+                    className="study-prose min-h-0 flex-1 overflow-y-auto p-4 text-sm leading-relaxed sm:p-6"
+                  >
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-                      {activeNote.content || '*Nothing written yet.*'}
+                      {normalizeStudyMarkdown(activeNote.content || '*Nothing written yet.*')}
                     </ReactMarkdown>
                   </div>
                 ) : (
@@ -284,7 +311,7 @@ export const NotesDrawer: React.FC<NotesDrawerProps> = ({
                     value={activeNote.content}
                     onChange={(e) => patchActive({ content: e.target.value })}
                     placeholder="Write your revision summary, formulas, mnemonics, or paste snippets copied from chat... (Markdown + LaTeX $$ supported, saved automatically)"
-                    className="flex-1 resize-none bg-transparent p-6 font-sans text-[13.5px] leading-relaxed text-[#e4e4e7] placeholder-[#6b7280] focus:outline-none"
+                    className="min-h-0 flex-1 resize-none bg-transparent p-4 font-sans text-[13.5px] leading-relaxed text-[#e4e4e7] placeholder-[#6b7280] focus:outline-none sm:p-6"
                   />
                 )}
               </>

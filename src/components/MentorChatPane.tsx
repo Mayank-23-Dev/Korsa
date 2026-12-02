@@ -33,16 +33,40 @@ import {
   ImagePlus,
   NotebookPen,
   Check,
+  SlidersHorizontal,
+  Radio,
+  Volume2,
+  VolumeX,
+  Loader2,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  RotateCcw,
 } from 'lucide-react';
 import { Select } from '@/components/ui/select';
+import { transcribeVoiceAudio } from '@/lib/aiStreamClient';
+import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
+import {
+  alignCuesToDomWords,
+  buildDomWordMap,
+  findWordIndexAtPoint,
+  findWordIndexForCharOffset,
+  isHeadingWord,
+  pickPreferredReadAloudVoice,
+  prepareSpeakableSentence,
+  type DomWordMap,
+} from '@/utils/interactiveReadAloud';
 import type {
   AgyModelInfo,
+  AiProviderConfig,
   ChatMessage,
   ChatThread,
   ExamMarkTier,
   MentorMode,
   StudyActivityMode,
   StudyTopicNode,
+  TtsVoiceInfo,
 } from '@/types/study';
 import {
   decodeDiagramStudyUrl,
@@ -92,6 +116,7 @@ interface MentorChatPaneProps {
   onStopStreaming: () => void;
   onExportRevision: () => void;
   onOpenScratchpad: () => void;
+  onOpenAiSettings?: () => void;
   onOpenDiagramToken: (token: ParsedDiagramToken) => void;
   onOpenSourceLink: (href: string, label?: string) => void;
   onSaveToNotes: (title: string, content: string) => void;
@@ -177,6 +202,149 @@ function buildMarkdownComponents(
   };
 }
 
+interface ReadAloudController {
+  id: number;
+  togglePlayPause: () => void;
+  stop: () => void;
+  jumpSentence: (delta: -1 | 1) => void;
+  getReadState: () => 'idle' | 'playing' | 'paused';
+  isOpen: () => boolean;
+}
+
+interface CachedSentenceAudio {
+  audioUrl: string;
+  wordCuesMs: number[];
+}
+
+const READ_SPEED_OPTIONS = [0.85, 1, 1.2, 1.4, 1.75] as const;
+const TTS_VOICE_STORAGE_KEY = 'korsa_tts_voice';
+const PREFERRED_AI_VOICE_IDS = [
+  'edge:en-US-AndrewMultilingualNeural',
+  'edge:en-US-EmmaMultilingualNeural',
+  'gemini:Puck',
+  'groq:troy',
+  'edge:en-IN-NeerjaExpressiveNeural',
+  'edge:en-US-AriaNeural',
+  'onecore:Microsoft Mark',
+];
+
+let nextStandardCardId = 1;
+const standardCardRegistry: ReadAloudController[] = [];
+let activeReadAloudController: ReadAloudController | null = null;
+let globalReadShortcutsAttached = false;
+
+function fetchAvailableTtsVoices(): Promise<TtsVoiceInfo[]> {
+  return getStudyAPI()
+    .tts.listVoices()
+    .then((list) => (Array.isArray(list) ? list : []))
+    .catch(() => []);
+}
+
+function chooseDefaultTtsVoice(voices: TtsVoiceInfo[]): string {
+  if (voices.length === 0) return '';
+  try {
+    const saved = window.localStorage.getItem(TTS_VOICE_STORAGE_KEY);
+    if (saved && voices.some((v) => v.id === saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  for (const preferred of PREFERRED_AI_VOICE_IDS) {
+    const found = voices.find((v) => v.id.toLowerCase() === preferred.toLowerCase());
+    if (found) return found.id;
+  }
+  return voices[0].id || voices[0].name;
+}
+
+function base64ToAudioObjectUrl(base64: string, mimeType = 'audio/wav'): string {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
+  return URL.createObjectURL(blob);
+}
+
+function ensureGlobalReadShortcuts(): void {
+  if (globalReadShortcutsAttached || typeof window === 'undefined') return;
+  globalReadShortcutsAttached = true;
+
+  window.addEventListener('keydown', (e: KeyboardEvent) => {
+    const targetEl = e.target as HTMLElement | null;
+    const inTextField =
+      targetEl?.closest('input, textarea, select, [contenteditable="true"]') !== null;
+
+    const getTargetController = (): ReadAloudController | null => {
+      if (activeReadAloudController && activeReadAloudController.isOpen()) {
+        return activeReadAloudController;
+      }
+      for (let i = standardCardRegistry.length - 1; i >= 0; i--) {
+        if (standardCardRegistry[i].isOpen()) return standardCardRegistry[i];
+      }
+      return standardCardRegistry[standardCardRegistry.length - 1] || null;
+    };
+
+    // Alt+P -> Global Play / Pause for Read Aloud
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'p') {
+      const ctrl = getTargetController();
+      if (!ctrl) return;
+      e.preventDefault();
+      ctrl.togglePlayPause();
+      return;
+    }
+
+    // Alt+S -> Global Stop for Read Aloud
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 's') {
+      const ctrl = activeReadAloudController ?? getTargetController();
+      if (!ctrl || ctrl.getReadState() === 'idle') return;
+      e.preventDefault();
+      ctrl.stop();
+      return;
+    }
+
+    if (inTextField) return;
+
+    // Space -> Play / Pause when Read Aloud is active/paused (doesn't hijack normal page scroll when idle)
+    if (
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (e.code === 'Space' || e.key === ' ')
+    ) {
+      const ctrl = activeReadAloudController;
+      if (!ctrl || ctrl.getReadState() === 'idle') return;
+      if (targetEl?.closest('button, a, [role="button"], select')) return;
+      e.preventDefault();
+      ctrl.togglePlayPause();
+      return;
+    }
+
+    // Escape -> Stop active Read Aloud unless Doubt modal or listbox dropdown is open
+    if (e.key === 'Escape' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (document.querySelector('[data-doubt-overlay], [role="listbox"]')) return;
+      const ctrl = activeReadAloudController;
+      if (ctrl && ctrl.getReadState() !== 'idle') {
+        ctrl.stop();
+      }
+      return;
+    }
+
+    // Ctrl+ArrowLeft / Ctrl+ArrowRight -> Previous / Next sentence while reading
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const ctrl = activeReadAloudController;
+      if (!ctrl || ctrl.getReadState() === 'idle') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        ctrl.jumpSentence(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        ctrl.jumpSentence(1);
+      }
+    }
+  });
+}
+
 const StandardAnswerCard: React.FC<{
   content: string;
   defaultOpen?: boolean;
@@ -185,18 +353,917 @@ const StandardAnswerCard: React.FC<{
 }> = ({ content, defaultOpen = true, markdownComponents, onSaveNote }) => {
   const [open, setOpen] = useState(defaultOpen);
   const [justSaved, setJustSaved] = useState(false);
+  const [readState, setReadState] = useState<'idle' | 'playing' | 'paused'>('idle');
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [activeWordIndex, setActiveWordIndex] = useState<number>(-1);
+  const [totalWords, setTotalWords] = useState<number>(0);
+  const [rateIdx, setRateIdx] = useState<number>(1);
+  const [tapJumpMode, setTapJumpMode] = useState(false);
+  const [ctrlHeld, setCtrlHeld] = useState(false);
+  const [nativeVoices, setNativeVoices] = useState<TtsVoiceInfo[]>([]);
+  const [selectedVoice, setSelectedVoice] = useState<string>('');
+  const [storyMode, setStoryMode] = useState(false);
+  const [engagingScript, setEngagingScript] = useState<string | null>(null);
+  const [engagingEngine, setEngagingEngine] = useState<string>('');
+  const [isGeneratingStory, setIsGeneratingStory] = useState(false);
+  const [wordHighlightRect, setWordHighlightRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const cardIdRef = useRef<number>(nextStandardCardId++);
+  const proseBodyRef = useRef<HTMLDivElement | null>(null);
+  const storyBodyRef = useRef<HTMLDivElement | null>(null);
+  const wordMapRef = useRef<DomWordMap | null>(null);
+  const playTokenRef = useRef(0);
+  const startTimerRef = useRef<number | null>(null);
+  const fallbackTimerRef = useRef<number | null>(null);
+  const syncRafRef = useRef<number | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const sentenceCacheRef = useRef<Map<string, Promise<CachedSentenceAudio | null>>>(new Map());
+  const wavUrlsRef = useRef<Set<string>>(new Set());
+  const currentSentenceIdxRef = useRef<number>(-1);
+  const currentWordCuesRef = useRef<number[]>([]);
+  const pausedByJumpRef = useRef(false);
+
+  const openRef = useRef(open);
+  openRef.current = open;
+  const storyModeRef = useRef(storyMode);
+  storyModeRef.current = storyMode;
+  const readStateRef = useRef<'idle' | 'playing' | 'paused'>('idle');
+  readStateRef.current = readState;
+  const activeWordRef = useRef<number>(-1);
+  activeWordRef.current = activeWordIndex;
+  const rate = READ_SPEED_OPTIONS[rateIdx];
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
+  const selectedVoiceRef = useRef(selectedVoice);
+  selectedVoiceRef.current = selectedVoice;
+
+  const isNativeDesktopTts = isElectronDesktop();
+  const hasModelTts = isNativeDesktopTts || nativeVoices.length > 0;
+  const hasModelTtsRef = useRef(hasModelTts);
+  hasModelTtsRef.current = hasModelTts;
+
+  // Load Neural AI & configured TTS voices (Edge Neural, Gemini TTS, Groq Orpheus, Offline)
+  useEffect(() => {
+    let alive = true;
+    void fetchAvailableTtsVoices().then((voices) => {
+      if (!alive || voices.length === 0) return;
+      setNativeVoices(voices);
+      setSelectedVoice((prev) =>
+        prev && voices.some((v) => v.id === prev) ? prev : chooseDefaultTtsVoice(voices),
+      );
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const getActiveBodyEl = (forStory?: boolean): HTMLDivElement | null => {
+    const useStory = forStory !== undefined ? forStory : storyModeRef.current;
+    return useStory && storyBodyRef.current ? storyBodyRef.current : proseBodyRef.current;
+  };
+
+  const stopRafSync = () => {
+    if (syncRafRef.current !== null) {
+      window.cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = null;
+    }
+  };
+
+  const stopNativeAudioElement = () => {
+    stopRafSync();
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // ignore
+      }
+      audioRef.current = null;
+    }
+    currentSentenceIdxRef.current = -1;
+    currentWordCuesRef.current = [];
+  };
+
+  const clearVisualHighlights = () => {
+    setWordHighlightRect(null);
+    try {
+      const cssAny = CSS as unknown as { highlights?: Map<string, unknown> };
+      cssAny.highlights?.delete('korsa-read-word');
+      cssAny.highlights?.delete('korsa-read-sentence');
+    } catch {
+      // ignore browsers without CSS Custom Highlight API
+    }
+  };
+
+  const applyVisualWordHighlight = (idx: number) => {
+    const bodyEl = getActiveBodyEl();
+    const map = wordMapRef.current;
+    if (!bodyEl || !map || idx < 0 || idx >= map.words.length) {
+      clearVisualHighlights();
+      return;
+    }
+
+    const entry = map.words[idx];
+    const sentence = map.sentences[entry.sentenceIndex];
+    try {
+      const wordRange = document.createRange();
+      wordRange.setStart(entry.node, entry.startOffset);
+      wordRange.setEnd(entry.node, entry.endOffset);
+
+      const wordRect = wordRange.getBoundingClientRect();
+      const bodyRect = bodyEl.getBoundingClientRect();
+      if (wordRect.width > 0 && wordRect.height > 0) {
+        setWordHighlightRect({
+          left: wordRect.left - bodyRect.left - 3,
+          top: wordRect.top - bodyRect.top - 1,
+          width: wordRect.width + 6,
+          height: wordRect.height + 2,
+        });
+
+        // Keep read-aloud cursor comfortably visible inside the scroll container
+        if (wordRect.top < 88 || wordRect.bottom > window.innerHeight - 108) {
+          const anchor = entry.node.parentElement;
+          anchor?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+
+      const cssAny = CSS as unknown as {
+        highlights?: Map<string, unknown>;
+      };
+      const HighlightCtor = (window as unknown as { Highlight?: new (...ranges: Range[]) => unknown })
+        .Highlight;
+      if (cssAny.highlights && HighlightCtor) {
+        cssAny.highlights.set('korsa-read-word', new HighlightCtor(wordRange));
+
+        if (sentence) {
+          const firstW = map.words[sentence.startWordIndex];
+          const lastW = map.words[sentence.endWordIndex];
+          if (firstW && lastW) {
+            const sentRange = document.createRange();
+            sentRange.setStart(firstW.node, firstW.startOffset);
+            sentRange.setEnd(lastW.node, lastW.endOffset);
+            cssAny.highlights.set('korsa-read-sentence', new HighlightCtor(sentRange));
+          }
+        }
+      }
+    } catch {
+      clearVisualHighlights();
+    }
+  };
+
+  const getOrSynthesizeSentence = (
+    sentIdx: number,
+    voiceName: string
+  ): Promise<CachedSentenceAudio | null> => {
+    const map = wordMapRef.current;
+    if (!map || sentIdx < 0 || sentIdx >= map.sentences.length) {
+      return Promise.resolve(null);
+    }
+    const sentence = map.sentences[sentIdx];
+    const sentWords = map.words.slice(sentence.startWordIndex, sentence.endWordIndex + 1);
+    const { spokenText } = prepareSpeakableSentence(sentWords);
+    if (!spokenText) return Promise.resolve(null);
+
+    const cacheKey = `${voiceName || 'default'}::${storyModeRef.current ? 'story' : 'exact'}::${sentIdx}::${spokenText}`;
+    const existing = sentenceCacheRef.current.get(cacheKey);
+    if (existing) return existing;
+
+    const promise = getStudyAPI()
+      .tts.speak({
+        text: spokenText,
+        voice: voiceName || undefined,
+        isHeading: isHeadingWord(sentWords[0]),
+        styleMode: storyModeRef.current ? 'engaging' : 'exact',
+      })
+      .then((res): CachedSentenceAudio | null => {
+        const payload = res.audioBase64 || res.wavBase64;
+        if (!res.ok || !payload) return null;
+        const audioUrl = base64ToAudioObjectUrl(payload, res.mimeType || 'audio/wav');
+        wavUrlsRef.current.add(audioUrl);
+        const wordCuesMs = alignCuesToDomWords(sentWords, res.cues || []);
+        return { audioUrl, wordCuesMs };
+      })
+      .catch(() => null);
+
+    sentenceCacheRef.current.set(cacheKey, promise);
+    return promise;
+  };
+
+  const stopReading = () => {
+    playTokenRef.current += 1;
+    pausedByJumpRef.current = false;
+    setIsBuffering(false);
+    if (startTimerRef.current !== null) {
+      window.clearTimeout(startTimerRef.current);
+      startTimerRef.current = null;
+    }
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+    stopNativeAudioElement();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+    if (activeReadAloudController?.id === cardIdRef.current) {
+      activeReadAloudController = null;
+    }
+    setReadState('idle');
+    setActiveWordIndex(-1);
+    clearVisualHighlights();
+  };
+
+  const stopReadingRef = useRef(stopReading);
+  stopReadingRef.current = stopReading;
+
+  const startWebSpeechSlice = (startIdx: number, rateOverride: number, token: number) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      stopReadingRef.current();
+      return;
+    }
+
+    const speakSentenceSlice = (wordIdx: number) => {
+      if (token !== playTokenRef.current) return;
+      const curMap = wordMapRef.current;
+      if (!curMap || wordIdx < 0 || wordIdx >= curMap.words.length) {
+        stopReadingRef.current();
+        return;
+      }
+
+      const startWord = curMap.words[wordIdx];
+      const sentence = curMap.sentences[startWord.sentenceIndex];
+      if (!sentence) {
+        stopReadingRef.current();
+        return;
+      }
+
+      const sliceWords = curMap.words.slice(wordIdx, sentence.endWordIndex + 1);
+      const { spokenText } = prepareSpeakableSentence(sliceWords);
+      if (!spokenText) {
+        speakSentenceSlice(sentence.endWordIndex + 1);
+        return;
+      }
+
+      const utter = new SpeechSynthesisUtterance(spokenText);
+      const preferredVoice = pickPreferredReadAloudVoice();
+      if (preferredVoice) utter.voice = preferredVoice;
+      utter.lang = preferredVoice?.lang || 'en-US';
+      utter.rate = rateOverride;
+      if (isHeadingWord(startWord)) {
+        utter.pitch = 1.05;
+      }
+
+      let gotRealBoundary = false;
+      let estCursor = 0;
+
+      const scheduleEstimatedStep = (delayMs: number) => {
+        if (fallbackTimerRef.current !== null) {
+          window.clearTimeout(fallbackTimerRef.current);
+        }
+        fallbackTimerRef.current = window.setTimeout(() => {
+          if (token !== playTokenRef.current || gotRealBoundary) return;
+          if (readStateRef.current !== 'playing') return;
+          estCursor += 1;
+          if (estCursor < sliceWords.length) {
+            const w = sliceWords[estCursor];
+            setActiveWordIndex(w.index);
+            applyVisualWordHighlight(w.index);
+            const charMs = Math.max(150, Math.min(580, (w.word.length * 56 + 75) / rateOverride));
+            scheduleEstimatedStep(charMs);
+          }
+        }, delayMs);
+      };
+
+      utter.onstart = () => {
+        if (token !== playTokenRef.current) return;
+        setActiveWordIndex(startWord.index);
+        applyVisualWordHighlight(startWord.index);
+        const firstWordDur = Math.max(240, (startWord.word.length * 58 + 90) / rateOverride);
+        scheduleEstimatedStep(firstWordDur);
+      };
+
+      utter.onboundary = (ev) => {
+        if (token !== playTokenRef.current) return;
+        if (ev.name && ev.name !== 'word') return;
+        gotRealBoundary = true;
+        if (fallbackTimerRef.current !== null) {
+          window.clearTimeout(fallbackTimerRef.current);
+          fallbackTimerRef.current = null;
+        }
+        const rawSlice = sliceWords.map((w) => w.word).join(' ');
+        const matchedIdx = findWordIndexForCharOffset(
+          sliceWords,
+          sliceWords[0]?.speechStart ?? 0,
+          Math.min(rawSlice.length, ev.charIndex ?? 0)
+        );
+        if (matchedIdx >= 0) {
+          setActiveWordIndex(matchedIdx);
+          applyVisualWordHighlight(matchedIdx);
+        }
+      };
+
+      utter.onend = () => {
+        if (token !== playTokenRef.current) return;
+        if (fallbackTimerRef.current !== null) {
+          window.clearTimeout(fallbackTimerRef.current);
+          fallbackTimerRef.current = null;
+        }
+        const nextWordIdx = sentence.endWordIndex + 1;
+        if (nextWordIdx < curMap.words.length) {
+          speakSentenceSlice(nextWordIdx);
+        } else {
+          stopReadingRef.current();
+        }
+      };
+
+      utter.onerror = (ev) => {
+        if (token !== playTokenRef.current) return;
+        if (ev.error === 'canceled' || ev.error === 'interrupted') return;
+        stopReadingRef.current();
+      };
+
+      window.speechSynthesis.speak(utter);
+    };
+
+    startTimerRef.current = window.setTimeout(() => {
+      speakSentenceSlice(startIdx);
+    }, 30);
+  };
+
+  const speakFromWordIndex = (
+    startIdx: number,
+    rateOverride?: number,
+    voiceOverride?: string,
+    forStoryOverride?: boolean,
+  ) => {
+    const bodyEl = getActiveBodyEl(forStoryOverride);
+    if (!bodyEl) return;
+
+    const map = buildDomWordMap(bodyEl);
+    wordMapRef.current = map;
+    setTotalWords(map.words.length);
+    if (map.words.length === 0) return;
+
+    const clampedIdx = Math.max(0, Math.min(startIdx, map.words.length - 1));
+    const effectiveRate = rateOverride ?? rateRef.current;
+    const effectiveVoice = voiceOverride ?? selectedVoiceRef.current;
+    const targetWord = map.words[clampedIdx];
+    const targetSentIdx = targetWord.sentenceIndex;
+    const targetSentence = map.sentences[targetSentIdx];
+    if (!targetSentence) return;
+
+    // Register this card as the active global Read Aloud controller
+    if (activeReadAloudController && activeReadAloudController.id !== cardIdRef.current) {
+      activeReadAloudController.stop();
+    }
+    activeReadAloudController = controllerRef.current;
+
+    // Fast 0ms seek inside already-loaded model audio on the same sentence!
+    if (
+      hasModelTtsRef.current &&
+      !voiceOverride &&
+      forStoryOverride === undefined &&
+      audioRef.current &&
+      currentSentenceIdxRef.current === targetSentIdx &&
+      currentWordCuesRef.current.length > 0 &&
+      readStateRef.current !== 'idle'
+    ) {
+      pausedByJumpRef.current = false;
+      const localIdx = Math.max(0, clampedIdx - targetSentence.startWordIndex);
+      const targetSec = Math.max(0, (currentWordCuesRef.current[localIdx] ?? 0) / 1000);
+      try {
+        audioRef.current.currentTime = targetSec;
+        audioRef.current.playbackRate = effectiveRate;
+        setReadState('playing');
+        setActiveWordIndex(clampedIdx);
+        applyVisualWordHighlight(clampedIdx);
+        void audioRef.current.play();
+        return;
+      } catch {
+        // fall through to clean reload if seek failed
+      }
+    }
+
+    const token = (playTokenRef.current += 1);
+    pausedByJumpRef.current = false;
+    if (startTimerRef.current !== null) {
+      window.clearTimeout(startTimerRef.current);
+      startTimerRef.current = null;
+    }
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+    stopNativeAudioElement();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+
+    setReadState('playing');
+    setActiveWordIndex(clampedIdx);
+    applyVisualWordHighlight(clampedIdx);
+
+    if (!hasModelTtsRef.current) {
+      startWebSpeechSlice(clampedIdx, effectiveRate, token);
+      return;
+    }
+
+    const playNativeSentence = async (sentIdx: number, entryWordIdx: number) => {
+      if (token !== playTokenRef.current) return;
+      const curMap = wordMapRef.current;
+      if (!curMap || sentIdx < 0 || sentIdx >= curMap.sentences.length) {
+        stopReadingRef.current();
+        return;
+      }
+
+      const sentence = curMap.sentences[sentIdx];
+      const sentWords = curMap.words.slice(sentence.startWordIndex, sentence.endWordIndex + 1);
+      if (sentWords.length === 0) {
+        void playNativeSentence(sentIdx + 1, sentence.endWordIndex + 1);
+        return;
+      }
+
+      setIsBuffering(true);
+      const cached = await getOrSynthesizeSentence(sentIdx, effectiveVoice);
+      if (token !== playTokenRef.current) return;
+      setIsBuffering(false);
+
+      if (!cached) {
+        // Seamless fallback to Web Speech if native synthesis fails or is unavailable
+        startWebSpeechSlice(entryWordIdx, effectiveRate, token);
+        return;
+      }
+
+      // Immediately prefetch next sentence in parallel for zero-gap transitions
+      if (sentIdx + 1 < curMap.sentences.length) {
+        void getOrSynthesizeSentence(sentIdx + 1, effectiveVoice);
+      }
+
+      const audio = new Audio(cached.audioUrl);
+      audioRef.current = audio;
+      currentSentenceIdxRef.current = sentIdx;
+      currentWordCuesRef.current = cached.wordCuesMs;
+      audio.playbackRate = rateRef.current;
+
+      const localStartIdx = Math.max(0, entryWordIdx - sentence.startWordIndex);
+      const initialSeekSec = Math.max(0, (cached.wordCuesMs[localStartIdx] ?? 0) / 1000);
+
+      let lastPaintedIdx = -1;
+      const syncHighlightFrame = () => {
+        if (token !== playTokenRef.current || audioRef.current !== audio) return;
+        if (readStateRef.current === 'playing' && !audio.paused) {
+          const nowMs = audio.currentTime * 1000;
+          const cues = cached.wordCuesMs;
+          let matchedLocal = localStartIdx;
+          for (let i = 0; i < cues.length; i++) {
+            if (cues[i] <= nowMs + 28) {
+              matchedLocal = i;
+            } else {
+              break;
+            }
+          }
+          const globalIdx = sentence.startWordIndex + matchedLocal;
+          if (globalIdx !== lastPaintedIdx && globalIdx < curMap.words.length) {
+            lastPaintedIdx = globalIdx;
+            setActiveWordIndex(globalIdx);
+            applyVisualWordHighlight(globalIdx);
+          }
+        }
+        syncRafRef.current = window.requestAnimationFrame(syncHighlightFrame);
+      };
+
+      audio.onended = () => {
+        if (token !== playTokenRef.current || audioRef.current !== audio) return;
+        stopRafSync();
+        const nextSentIdx = sentIdx + 1;
+        if (nextSentIdx < curMap.sentences.length) {
+          void playNativeSentence(nextSentIdx, curMap.sentences[nextSentIdx].startWordIndex);
+        } else {
+          stopReadingRef.current();
+        }
+      };
+
+      audio.onerror = () => {
+        if (token !== playTokenRef.current) return;
+        stopRafSync();
+        stopReadingRef.current();
+      };
+
+      const startPlayback = async () => {
+        if (token !== playTokenRef.current || audioRef.current !== audio) return;
+        if (initialSeekSec > 0.02) {
+          try {
+            audio.currentTime = initialSeekSec;
+          } catch {
+            // ignore seek clamp
+          }
+        }
+        try {
+          audio.playbackRate = rateRef.current;
+          await audio.play();
+          if (token !== playTokenRef.current) return;
+          syncRafRef.current = window.requestAnimationFrame(syncHighlightFrame);
+        } catch {
+          if (token === playTokenRef.current) {
+            stopReadingRef.current();
+          }
+        }
+      };
+
+      if (audio.readyState >= 1) {
+        void startPlayback();
+      } else {
+        audio.addEventListener('loadedmetadata', () => void startPlayback(), { once: true });
+      }
+    };
+
+    void playNativeSentence(targetSentIdx, clampedIdx);
+  };
+
+  const togglePlayPause = () => {
+    if (!openRef.current) setOpen(true);
+
+    if (readStateRef.current === 'playing') {
+      if (hasModelTtsRef.current && audioRef.current) {
+        try {
+          audioRef.current.pause();
+        } catch {
+          // ignore
+        }
+        stopRafSync();
+        setIsBuffering(false);
+        setReadState('paused');
+        return;
+      }
+
+      playTokenRef.current += 1;
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        // ignore
+      }
+      setReadState('paused');
+      return;
+    }
+
+    if (readStateRef.current === 'paused') {
+      if (
+        hasModelTtsRef.current &&
+        audioRef.current &&
+        !pausedByJumpRef.current &&
+        currentSentenceIdxRef.current >= 0
+      ) {
+        try {
+          audioRef.current.playbackRate = rateRef.current;
+          setReadState('playing');
+          void audioRef.current.play();
+          const curAudio = audioRef.current;
+          const sentIdx = currentSentenceIdxRef.current;
+          const cues = currentWordCuesRef.current;
+          const token = playTokenRef.current;
+          const curMap = wordMapRef.current;
+          const sentence = curMap?.sentences[sentIdx];
+          if (curMap && sentence) {
+            let lastPaintedIdx = activeWordRef.current;
+            const resumeTick = () => {
+              if (token !== playTokenRef.current || audioRef.current !== curAudio) return;
+              if (readStateRef.current === 'playing' && !curAudio.paused) {
+                const nowMs = curAudio.currentTime * 1000;
+                let matchedLocal = 0;
+                for (let i = 0; i < cues.length; i++) {
+                  if (cues[i] <= nowMs + 28) matchedLocal = i;
+                  else break;
+                }
+                const globalIdx = sentence.startWordIndex + matchedLocal;
+                if (globalIdx !== lastPaintedIdx && globalIdx < curMap.words.length) {
+                  lastPaintedIdx = globalIdx;
+                  setActiveWordIndex(globalIdx);
+                  applyVisualWordHighlight(globalIdx);
+                }
+              }
+              syncRafRef.current = window.requestAnimationFrame(resumeTick);
+            };
+            syncRafRef.current = window.requestAnimationFrame(resumeTick);
+          }
+          return;
+        } catch {
+          // fall through to clean restart from activeWordRef
+        }
+      }
+
+      if (activeWordRef.current >= 0) {
+        speakFromWordIndex(activeWordRef.current);
+        return;
+      }
+    }
+
+    window.setTimeout(() => {
+      speakFromWordIndex(0);
+    }, openRef.current ? 0 : 40);
+  };
+
+  const jumpSentence = (delta: -1 | 1) => {
+    const bodyEl = getActiveBodyEl();
+    const map = wordMapRef.current ?? (bodyEl ? buildDomWordMap(bodyEl) : null);
+    if (!map || map.sentences.length === 0) return;
+    wordMapRef.current = map;
+    const curWord = map.words[Math.max(0, activeWordRef.current)];
+    const curSentIdx = curWord ? curWord.sentenceIndex : 0;
+    const targetSentIdx = Math.max(0, Math.min(map.sentences.length - 1, curSentIdx + delta));
+    const targetWordIdx = map.sentences[targetSentIdx].startWordIndex;
+    if (readStateRef.current === 'playing') {
+      speakFromWordIndex(targetWordIdx);
+    } else {
+      pausedByJumpRef.current = true;
+      setTotalWords(map.words.length);
+      setActiveWordIndex(targetWordIdx);
+      setReadState('paused');
+      applyVisualWordHighlight(targetWordIdx);
+    }
+  };
+
+  const handleCycleSpeed = () => {
+    const nextIdx = (rateIdx + 1) % READ_SPEED_OPTIONS.length;
+    setRateIdx(nextIdx);
+    const nextRate = READ_SPEED_OPTIONS[nextIdx];
+    rateRef.current = nextRate;
+    if (hasModelTtsRef.current && audioRef.current) {
+      audioRef.current.playbackRate = nextRate;
+      return;
+    }
+    if (readState === 'playing' && activeWordRef.current >= 0) {
+      speakFromWordIndex(activeWordRef.current, nextRate);
+    }
+  };
+
+  const toggleInterestingMode = async () => {
+    if (!openRef.current) setOpen(true);
+    if (storyModeRef.current) {
+      if (readStateRef.current !== 'idle') stopReadingRef.current();
+      storyModeRef.current = false;
+      setStoryMode(false);
+      return;
+    }
+
+    if (readStateRef.current !== 'idle') stopReadingRef.current();
+    storyModeRef.current = true;
+    setStoryMode(true);
+
+    if (engagingScript) {
+      window.setTimeout(() => {
+        speakFromWordIndex(0, rateRef.current, selectedVoiceRef.current, true);
+      }, 45);
+      return;
+    }
+
+    setIsGeneratingStory(true);
+    try {
+      const res = await getStudyAPI().tts.makeEngagingScript({ content });
+      if (res.ok && res.script) {
+        setEngagingScript(res.script);
+        setEngagingEngine(res.engine || '');
+        window.setTimeout(() => {
+          if (storyModeRef.current) {
+            speakFromWordIndex(0, rateRef.current, selectedVoiceRef.current, true);
+          }
+        }, 60);
+      }
+    } finally {
+      setIsGeneratingStory(false);
+    }
+  };
+
+  const handleVoiceChange = (nextVoice: string) => {
+    setSelectedVoice(nextVoice);
+    selectedVoiceRef.current = nextVoice;
+    try {
+      window.localStorage.setItem(TTS_VOICE_STORAGE_KEY, nextVoice);
+    } catch {
+      // ignore
+    }
+    pausedByJumpRef.current = true;
+    if (readStateRef.current === 'playing' && activeWordRef.current >= 0) {
+      speakFromWordIndex(activeWordRef.current, rateRef.current, nextVoice);
+    }
+  };
+
+  const handleBodyClick = (forStory: boolean, e: React.MouseEvent<HTMLDivElement>) => {
+    const isCtrlSeek = e.ctrlKey || e.metaKey;
+    if (!isCtrlSeek && !tapJumpMode) return;
+    if (!isCtrlSeek) {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
+    }
+
+    const bodyEl = forStory ? storyBodyRef.current : proseBodyRef.current;
+    if (!bodyEl) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, a, input, textarea, select')) return;
+
+    if (forStory !== storyModeRef.current) {
+      stopReadingRef.current();
+      storyModeRef.current = forStory;
+      setStoryMode(forStory);
+    }
+
+    const map = buildDomWordMap(bodyEl);
+    wordMapRef.current = map;
+    setTotalWords(map.words.length);
+    if (map.words.length === 0) return;
+
+    const hitIdx = findWordIndexAtPoint(bodyEl, map.words, e.clientX, e.clientY);
+    if (hitIdx < 0) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+    speakFromWordIndex(hitIdx, rateRef.current, selectedVoiceRef.current, forStory);
+  };
+
+  const controllerRef = useRef<ReadAloudController>({
+    id: cardIdRef.current,
+    togglePlayPause: () => togglePlayPause(),
+    stop: () => stopReadingRef.current(),
+    jumpSentence: (d) => jumpSentence(d),
+    getReadState: () => readStateRef.current,
+    isOpen: () => openRef.current,
+  });
+  controllerRef.current.togglePlayPause = togglePlayPause;
+  controllerRef.current.stop = () => stopReadingRef.current();
+  controllerRef.current.jumpSentence = jumpSentence;
+  controllerRef.current.getReadState = () => readStateRef.current;
+  controllerRef.current.isOpen = () => openRef.current;
+
+  // Register this card for global Play/Pause (Alt+P / Space) & Stop (Alt+S / Esc) shortcuts
+  useEffect(() => {
+    ensureGlobalReadShortcuts();
+    const ctrl = controllerRef.current;
+    standardCardRegistry.push(ctrl);
+    return () => {
+      const idx = standardCardRegistry.indexOf(ctrl);
+      if (idx !== -1) standardCardRegistry.splice(idx, 1);
+      if (activeReadAloudController === ctrl) {
+        activeReadAloudController = null;
+      }
+      if (readStateRef.current !== 'idle') {
+        stopReadingRef.current();
+      }
+      for (const u of wavUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      }
+      wavUrlsRef.current.clear();
+      sentenceCacheRef.current.clear();
+    };
+  }, []);
+
+  // Track Ctrl/Meta hold while card is open so cursor shows seek intent cleanly
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') setCtrlHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') setCtrlHeld(false);
+    };
+    const onBlur = () => setCtrlHeld(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [open]);
+
+  // Stop speech cleanly on collapse
+  useEffect(() => {
+    if (!open && readStateRef.current !== 'idle') {
+      stopReadingRef.current();
+    }
+  }, [open]);
+
+  const canReadAloud =
+    hasModelTts || (typeof window !== 'undefined' && 'speechSynthesis' in window);
+  const pctRead =
+    totalWords > 0 && activeWordIndex >= 0
+      ? Math.min(100, Math.round(((activeWordIndex + 1) / totalWords) * 100))
+      : 0;
+  const wordHighlightOverlay = wordHighlightRect ? (
+    <div
+      aria-hidden="true"
+      data-no-read="true"
+      className="pointer-events-none absolute z-0 rounded-md border border-[#34d399]/75 bg-[#10b981]/20 shadow-[0_0_12px_rgba(16,185,129,0.28)] transition-all duration-75 ease-out"
+      style={{
+        left: `${wordHighlightRect.left}px`,
+        top: `${wordHighlightRect.top}px`,
+        width: `${wordHighlightRect.width}px`,
+        height: `${wordHighlightRect.height}px`,
+      }}
+    />
+  ) : null;
+
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-[#10b981]/40 bg-[#10b981]/5">
-      <div className="flex w-full items-center justify-between border-b border-[#10b981]/20 bg-[#10b981]/10 px-3.5 py-2 text-xs font-semibold text-[#34d399]">
+    <div className="my-3 rounded-xl border border-[#10b981]/40 bg-[#10b981]/5">
+      <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-[#10b981]/20 bg-[#10b981]/10 px-3.5 py-2 text-xs font-semibold text-[#34d399]">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="inline-flex flex-1 items-center gap-2 text-left font-display"
+          className="inline-flex min-w-0 flex-1 items-center gap-2 text-left font-display"
         >
-          <BookOpenCheck className="h-4 w-4" />
-          <span>STANDARD TEXTBOOK &amp; EXAM ANSWER</span>
+          <BookOpenCheck className="h-4 w-4 shrink-0" />
+          <span className="truncate">STANDARD TEXTBOOK &amp; EXAM ANSWER</span>
         </button>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          {canReadAloud && (
+            <>
+              <button
+                type="button"
+                onClick={() => void toggleInterestingMode()}
+                disabled={isGeneratingStory}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition ${
+                  storyMode
+                    ? 'border-[#38bdf8] bg-[#38bdf8]/20 text-[#e0f2fe] shadow-[0_0_12px_rgba(56,189,248,0.25)]'
+                    : 'border-[#38bdf8]/40 bg-[#08080a]/70 text-[#7dd3fc] hover:bg-[#38bdf8]/15'
+                }`}
+                title="Turn this textbook answer into a lively, interesting mentor walkthrough with real-world analogy & memory hack"
+              >
+                {isGeneratingStory ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3" />
+                )}
+                <span>{isGeneratingStory ? 'Crafting...' : storyMode ? 'Story ON' : 'Interesting Story'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={togglePlayPause}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition ${
+                  readState === 'playing'
+                    ? 'border-[#34d399] bg-[#10b981]/25 text-white shadow-[0_0_12px_rgba(16,185,129,0.28)]'
+                    : readState === 'paused'
+                      ? 'border-[#38bdf8]/60 bg-[#38bdf8]/15 text-[#7dd3fc]'
+                      : 'border-[#10b981]/40 bg-[#08080a]/70 text-[#34d399] hover:bg-[#10b981]/20'
+                }`}
+                title="Interactive Read Aloud — Alt+P (or Space while reading) to Play/Pause · Alt+S (or Esc) to Stop · Ctrl+Click any word to jump"
+              >
+                {isBuffering ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : readState === 'playing' ? (
+                  <Pause className="h-3 w-3" />
+                ) : (
+                  <Volume2 className="h-3 w-3" />
+                )}
+                <span>
+                  {readState === 'playing'
+                    ? 'Pause'
+                    : readState === 'paused'
+                      ? 'Resume'
+                      : 'Read Aloud'}
+                </span>
+                <span className="hidden rounded bg-black/25 px-1 py-0 text-[9px] font-mono opacity-80 sm:inline">
+                  Alt+P
+                </span>
+              </button>
+              {readState !== 'idle' && (
+                <button
+                  type="button"
+                  onClick={stopReading}
+                  className="inline-flex items-center gap-1 rounded-md border border-red-500/35 bg-red-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-red-300 transition hover:bg-red-500/20"
+                  title="Stop Read Aloud (Alt+S or Esc)"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span className="hidden sm:inline">Stop</span>
+                </button>
+              )}
+            </>
+          )}
           {onSaveNote && (
             <button
               type="button"
@@ -217,16 +1284,178 @@ const StandardAnswerCard: React.FC<{
           </button>
         </div>
       </div>
+
+      {open && readState !== 'idle' && (
+        <div
+          data-no-read="true"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#10b981]/20 bg-[#0b1312]/95 px-3.5 py-1.5 text-[11px] text-[#d4d4d8]"
+        >
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => jumpSentence(-1)}
+              className="rounded-md border border-white/[0.1] bg-white/[0.04] p-1 text-[#a1a1aa] hover:text-white"
+              title="Previous sentence (Ctrl+Left)"
+            >
+              <SkipBack className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={togglePlayPause}
+              className="inline-flex items-center gap-1 rounded-md border border-[#10b981]/45 bg-[#10b981]/20 px-2 py-0.5 font-medium text-[#34d399] hover:bg-[#10b981]/30"
+              title="Play / Pause (Alt+P or Space)"
+            >
+              {isBuffering ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : readState === 'playing' ? (
+                <Pause className="h-3 w-3" />
+              ) : (
+                <Play className="h-3 w-3" />
+              )}
+              <span>{readState === 'playing' ? 'Pause' : 'Play'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpSentence(1)}
+              className="rounded-md border border-white/[0.1] bg-white/[0.04] p-1 text-[#a1a1aa] hover:text-white"
+              title="Next sentence (Ctrl+Right)"
+            >
+              <SkipForward className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => speakFromWordIndex(0)}
+              className="rounded-md border border-white/[0.1] bg-white/[0.04] p-1 text-[#a1a1aa] hover:text-white"
+              title="Restart from beginning"
+            >
+              <RotateCcw className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={stopReading}
+              className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-medium text-red-300 hover:bg-red-500/20"
+              title="Stop reading (Alt+S or Esc)"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              <span className="hidden font-mono text-[9px] opacity-80 sm:inline">Alt+S</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCycleSpeed}
+              className="ml-1 rounded-md border border-white/[0.1] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#7dd3fc] hover:border-[#38bdf8]/50"
+              title="Click to change reading speed"
+            >
+              {rate}x
+            </button>
+            {nativeVoices.length > 0 && (
+              <Select
+                value={selectedVoice}
+                onValueChange={handleVoiceChange}
+                title="Choose AI TTS Voice Model"
+                triggerClassName="!h-6 max-w-[165px] !rounded-md !px-1.5 !py-0 !text-[10px] !gap-1"
+                options={nativeVoices.map((v) => ({
+                  value: v.id,
+                  label: v.badge ? `${v.name.replace(/\s*\([^)]*\)$/, '')} · ${v.badge}` : v.name,
+                  description: `${v.name} · ${v.lang}${v.gender ? ` · ${v.gender}` : ''}`,
+                }))}
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => setTapJumpMode((v) => !v)}
+              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                tapJumpMode
+                  ? 'border-[#38bdf8]/55 bg-[#38bdf8]/20 text-[#7dd3fc]'
+                  : 'border-white/[0.1] bg-white/[0.04] text-[#9ca3af] hover:text-white'
+              }`}
+              title="Tap any word directly to jump cursor (or Ctrl+Click anytime)"
+            >
+              {tapJumpMode ? 'Tap Jump ON' : 'Tap Jump'}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="hidden text-[10px] text-[#9ca3af] md:inline">
+              Ctrl+Click word · Space/Alt+P Pause · Esc/Alt+S Stop
+            </span>
+            {totalWords > 0 && (
+              <div className="flex items-center gap-1.5">
+                <div className="h-1.5 w-16 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#10b981] to-[#38bdf8] transition-all duration-150"
+                    style={{ width: `${pctRead}%` }}
+                  />
+                </div>
+                <span className="font-mono text-[10px] tabular-nums text-[#34d399]">
+                  {Math.max(1, activeWordIndex + 1)}/{totalWords}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {open && storyMode && (
+        <div className="border-b border-[#38bdf8]/25 bg-gradient-to-br from-[#0f172a]/90 via-[#0c1a24]/85 to-[#0b1312]/90 px-4 py-3">
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-[#7dd3fc]">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3 w-3" />
+              Engaging Mentor Walkthrough
+              {engagingEngine && (
+                <span className="rounded border border-[#38bdf8]/30 bg-[#38bdf8]/10 px-1.5 py-0 text-[9px] font-normal normal-case text-[#bae6fd]">
+                  {engagingEngine}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => void toggleInterestingMode()}
+              className="text-[10px] font-normal normal-case text-[#9ca3af] hover:text-white"
+            >
+              Switch to Textbook
+            </button>
+          </div>
+          {isGeneratingStory ? (
+            <div className="flex items-center gap-2 py-2 text-xs text-[#bae6fd]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>Turning this answer into a lively story &amp; exam hook...</span>
+            </div>
+          ) : engagingScript ? (
+            <div
+              ref={storyBodyRef}
+              onClick={(e) => handleBodyClick(true, e)}
+              title={ctrlHeld ? 'Click word to move Read Aloud cursor here' : undefined}
+              className={`study-prose relative text-[13.5px] leading-relaxed text-[#e0f2fe] ${
+                ctrlHeld || tapJumpMode ? 'cursor-pointer' : ''
+              }`}
+            >
+              {storyMode && wordHighlightOverlay}
+              <p className="relative z-10 m-0">{engagingScript}</p>
+            </div>
+          ) : null}
+        </div>
+      )}
+
       {open && (
-        <div className="study-prose px-4 py-3 text-sm">
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm, remarkMath]}
-            rehypePlugins={[rehypeKatex]}
-            urlTransform={(url) => url}
-            components={markdownComponents}
-          >
-            {content}
-          </ReactMarkdown>
+        <div
+          ref={proseBodyRef}
+          onClick={(e) => handleBodyClick(false, e)}
+          title={ctrlHeld ? 'Click word to move Read Aloud cursor here' : undefined}
+          className={`study-prose relative px-4 py-3 text-sm ${
+            ctrlHeld || tapJumpMode ? 'cursor-pointer' : ''
+          }`}
+        >
+          {!storyMode && wordHighlightOverlay}
+          <div className="relative z-10">
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm, remarkMath]}
+              rehypePlugins={[rehypeKatex]}
+              urlTransform={(url) => url}
+              components={markdownComponents}
+            >
+              {content}
+            </ReactMarkdown>
+          </div>
         </div>
       )}
     </div>
@@ -260,6 +1489,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   onStopStreaming,
   onExportRevision,
   onOpenScratchpad,
+  onOpenAiSettings,
   onOpenDiagramToken,
   onOpenSourceLink,
   onSaveToNotes,
@@ -273,17 +1503,37 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   const [timerRunning, setTimerRunning] = useState(false);
   const [isDictating, setIsDictating] = useState(false);
   const [dictationReady, setDictationReady] = useState(false);
-  const [dictationStatus, setDictationStatus] = useState<string>('Starting Whisper mic…');
+  const [dictationStatus, setDictationStatus] = useState<string>('Starting /voice…');
   const [interimSpeech, setInterimSpeech] = useState('');
   const [micLevel, setMicLevel] = useState(0);
   const [speechError, setSpeechError] = useState<string | null>(null);
+  const [voiceMode, setVoiceMode] = useState<'dictate' | 'live'>('dictate');
+  const [voiceEngineLabel, setVoiceEngineLabel] = useState<string>('Voice');
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
+  const [voiceAutoRead, setVoiceAutoRead] = useState(false);
   const [attachedPhotos, setAttachedPhotos] = useState<AttachedPhoto[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const mobilePhotoInputRef = useRef<HTMLInputElement>(null);
   const isDictatingRef = useRef(false);
   isDictatingRef.current = isDictating;
+  const voiceModeRef = useRef<'dictate' | 'live'>('dictate');
+  voiceModeRef.current = voiceMode;
+  const voiceBackendRef = useRef<'cloud' | 'windows' | 'web'>('windows');
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const analyserRafRef = useRef<number | null>(null);
+  const cloudCancelRef = useRef(false);
+  const cloudConfigRef = useRef<AiProviderConfig | null>(null);
+  const draftBeforeVoiceRef = useRef('');
+  const pendingLiveWindowsSendRef = useRef(false);
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const prevMsgCountRef = useRef(messages.length);
+  const wasStreamingRef = useRef(false);
 
   // Sync default countdown duration when mark tier changes
   useEffect(() => {
@@ -312,10 +1562,31 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   };
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const msgAdded = messages.length > prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
+    if (msgAdded || stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [messages, isStreaming]);
 
   const stopMicCapture = () => {
+    if (analyserRafRef.current !== null) {
+      cancelAnimationFrame(analyserRafRef.current);
+      analyserRafRef.current = null;
+    }
+    if (mediaRecorderRef.current) {
+      const rec = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (processorRef.current) {
       try {
         processorRef.current.disconnect();
@@ -338,17 +1609,71 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     setMicLevel(0);
   };
 
-  // Subscribe to offline Whisper Talk-to-Type speech events
+  // Voice recording elapsed timer
   useEffect(() => {
-    const speechApi = window.studyAPI?.speech;
+    if (!isDictating || !dictationReady) {
+      setVoiceElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setVoiceElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isDictating, dictationReady]);
+
+  // Optional TTS auto-read when reply finishes in /voice live
+  useEffect(() => {
+    if (wasStreamingRef.current && !isStreaming && voiceAutoRead) {
+      const last = messages[messages.length - 1];
+      if (last?.role === 'assistant' && last.content.trim() && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const spoken = last.content
+            .replace(/```[\s\S]*?```/g, ' Code block. ')
+            .replace(/\[\[DIAGRAM:[^\]]+\]\]/g, '')
+            .replace(/\$+/g, '')
+            .replace(/[#*_`>|~]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 900);
+          if (spoken) {
+            const u = new SpeechSynthesisUtterance(spoken);
+            u.rate = 1.04;
+            window.speechSynthesis.speak(u);
+          }
+        } catch {
+          // ignore TTS failure
+        }
+      }
+    }
+    wasStreamingRef.current = isStreaming;
+  }, [isStreaming, messages, voiceAutoRead]);
+
+  // Subscribe to Windows Native Speech / Web Speech events
+  useEffect(() => {
+    const speechApi = getStudyAPI().speech;
     if (!speechApi) return;
     const unsub = speechApi.onEvent((ev) => {
+      if (voiceBackendRef.current === 'cloud') return;
       if (ev.type === 'status') {
-        setDictationStatus(ev.text || 'Preparing Whisper…');
+        setDictationStatus(ev.text || 'Starting Voice…');
       } else if (ev.type === 'ready') {
         setDictationReady(true);
-        setDictationStatus(`Whisper (${ev.recognizer || 'base.en'}) • Live typing…`);
+        const label =
+          ev.recognizer === 'windows-speech'
+            ? 'Windows Voice'
+            : ev.recognizer === 'android-web-speech'
+              ? 'Device Voice'
+              : ev.recognizer || 'Voice';
+        setVoiceEngineLabel(label);
+        setDictationStatus(
+          voiceModeRef.current === 'live'
+            ? '/voice live • Speak now…'
+            : '/voice dictate • Speak now…',
+        );
         setSpeechError(null);
+      } else if (ev.type === 'level') {
+        setMicLevel(Math.min(100, Math.max(0, Number(ev.level ?? 0))));
       } else if (ev.type === 'interim') {
         setInterimSpeech(ev.text || '');
       } else if (ev.type === 'final') {
@@ -358,6 +1683,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
           setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
         }
       } else if (ev.type === 'error') {
+        pendingLiveWindowsSendRef.current = false;
         stopMicCapture();
         setSpeechError(ev.error || 'Voice dictation failed.');
         setIsDictating(false);
@@ -367,116 +1693,311 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
         stopMicCapture();
         setIsDictating(false);
         setDictationReady(false);
+        let latestFinal = '';
         setInterimSpeech((cur) => {
-          if (cur.trim()) {
-            setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${cur.trim()}` : cur.trim()));
-          }
+          latestFinal = cur.trim();
           return '';
+        });
+        setDraft((prev) => {
+          const next = latestFinal
+            ? prev.trim()
+              ? `${prev.trimEnd()} ${latestFinal}`
+              : latestFinal
+            : prev;
+          if (pendingLiveWindowsSendRef.current && next.trim()) {
+            pendingLiveWindowsSendRef.current = false;
+            window.setTimeout(() => {
+              onSendMessage(next.trim());
+              setDraft('');
+            }, 0);
+          } else {
+            pendingLiveWindowsSendRef.current = false;
+          }
+          return next;
         });
       }
     });
     return () => {
       unsub();
       stopMicCapture();
-      if (isDictatingRef.current) {
+      if (isDictatingRef.current && voiceBackendRef.current !== 'cloud') {
         speechApi.stop().catch(() => {});
       }
     };
-  }, []);
+  }, [onSendMessage]);
 
-  const toggleDictation = async () => {
-    const speechApi = window.studyAPI?.speech;
-    if (isDictating) {
-      stopMicCapture();
-      if (interimSpeech.trim()) {
-        const trailing = interimSpeech.trim();
-        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${trailing}` : trailing));
-      }
+  const finishVoiceSession = async (opts?: { cancel?: boolean }) => {
+    const cancel = Boolean(opts?.cancel);
+    if (!isDictatingRef.current) return;
+
+    if (voiceBackendRef.current === 'cloud') {
+      cloudCancelRef.current = cancel;
       setIsDictating(false);
       setDictationReady(false);
       setInterimSpeech('');
-      if (speechApi) await speechApi.stop();
+      if (cancel) {
+        stopMicCapture();
+        setDraft(draftBeforeVoiceRef.current);
+        return;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        setIsTranscribing(true);
+        setDictationStatus(`Transcribing via ${voiceEngineLabel}…`);
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          stopMicCapture();
+          setIsTranscribing(false);
+        }
+      } else {
+        stopMicCapture();
+      }
       return;
     }
 
+    // Windows Speech / Web Speech
+    if (cancel) {
+      pendingLiveWindowsSendRef.current = false;
+      setDraft(draftBeforeVoiceRef.current);
+      setInterimSpeech('');
+    } else if (voiceModeRef.current === 'live') {
+      pendingLiveWindowsSendRef.current = true;
+    }
+
+    if (!cancel && interimSpeech.trim()) {
+      const trailing = interimSpeech.trim();
+      setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${trailing}` : trailing));
+    }
+    setIsDictating(false);
+    setDictationReady(false);
+    setInterimSpeech('');
+    stopMicCapture();
+    await getStudyAPI().speech?.stop().catch(() => {});
+  };
+
+  const startVoiceSession = async (requestedMode?: 'dictate' | 'live') => {
+    const mode = requestedMode ?? voiceMode;
+    setVoiceMode(mode);
+    voiceModeRef.current = mode;
+
+    if (isDictatingRef.current) {
+      await finishVoiceSession({ cancel: false });
+      return;
+    }
+    if (isTranscribing || isStreaming) return;
+
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+
     setSpeechError(null);
+    draftBeforeVoiceRef.current = draft;
+
+    let cfg: AiProviderConfig | null = null;
+    try {
+      cfg = (await getStudyAPI().aiSettings?.get?.()) ?? null;
+    } catch {
+      cfg = null;
+    }
+
+    const hasGemini = Boolean(cfg?.geminiApiKey?.trim());
+    const hasOpenAiSpeech = Boolean(
+      cfg?.openaiApiKey?.trim() && /groq\.com|openai\.com/i.test(cfg.openaiBaseUrl || ''),
+    );
+    // Respect activeEngine on Windows Desktop: when agy CLI is active, use Windows Native Voice instead of cloud Gemini/Groq APIs.
+    const preferCloudVoice =
+      Boolean(cfg && (hasGemini || hasOpenAiSpeech) && navigator.mediaDevices?.getUserMedia) &&
+      (!isElectronDesktop() || cfg?.activeEngine !== 'agy');
+
+    // Path 1: Cloud AI Voice (Gemini Flash Audio or Groq/OpenAI Whisper)
+    if (preferCloudVoice && cfg) {
+      try {
+        voiceBackendRef.current = 'cloud';
+        cloudConfigRef.current = cfg;
+        cloudCancelRef.current = false;
+        recordedChunksRef.current = [];
+
+        const label =
+          cfg.activeEngine === 'openai-compat' && hasOpenAiSpeech
+            ? /groq\.com/i.test(cfg.openaiBaseUrl)
+              ? 'Groq Whisper'
+              : 'OpenAI Whisper'
+            : hasGemini
+              ? 'Gemini Voice'
+              : 'Groq Whisper';
+        setVoiceEngineLabel(label);
+        setIsDictating(true);
+        setDictationReady(false);
+        setDictationStatus(`Opening mic (${label})…`);
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        micStreamRef.current = stream;
+
+        // Live waveform level meter
+        try {
+          const audioCtx = new AudioContext();
+          audioCtxRef.current = audioCtx;
+          const src = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const tick = () => {
+            if (!isDictatingRef.current || voiceBackendRef.current !== 'cloud') return;
+            analyser.getByteTimeDomainData(bins);
+            let sumSq = 0;
+            for (let i = 0; i < bins.length; i++) {
+              const v = (bins[i] - 128) / 128;
+              sumSq += v * v;
+            }
+            const rms = Math.sqrt(sumSq / bins.length);
+            setMicLevel(Math.min(100, Math.round(rms * 420)));
+            analyserRafRef.current = requestAnimationFrame(tick);
+          };
+          analyserRafRef.current = requestAnimationFrame(tick);
+        } catch {
+          // Waveform optional
+        }
+
+        const preferredMimes = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/mp4',
+          'audio/ogg;codecs=opus',
+        ];
+        const mimeType =
+          typeof MediaRecorder !== 'undefined'
+            ? preferredMimes.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+            : '';
+
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        mediaRecorderRef.current = recorder;
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            recordedChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          const wasCancelled = cloudCancelRef.current;
+          const chunks = recordedChunksRef.current;
+          const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+          stopMicCapture();
+
+          if (wasCancelled || chunks.length === 0) {
+            setIsTranscribing(false);
+            return;
+          }
+
+          setIsTranscribing(true);
+          setDictationStatus(`Transcribing via ${label}…`);
+
+          try {
+            const blob = new Blob(chunks, { type: finalMime });
+            const arrayBuf = await blob.arrayBuffer();
+            const bytes = new Uint8Array(arrayBuf);
+            let binary = '';
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + step));
+            }
+            const audioBase64 = btoa(binary);
+            const activeCfg = cloudConfigRef.current ?? cfg!;
+            const res = await transcribeVoiceAudio({
+              audioBase64,
+              mimeType: finalMime,
+              config: activeCfg,
+            });
+            const text = res.text.trim();
+            if (!text) {
+              setSpeechError('No clear speech detected — try speaking closer to the mic.');
+            } else if (voiceModeRef.current === 'live') {
+              const base = draftBeforeVoiceRef.current.trim();
+              const combined = base ? `${base} ${text}` : text;
+              setDraft('');
+              onSendMessage(combined);
+            } else {
+              setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+            }
+          } catch (err) {
+            setSpeechError(
+              err instanceof Error ? err.message : 'Cloud voice transcription failed.',
+            );
+          } finally {
+            setIsTranscribing(false);
+          }
+        };
+
+        recorder.start(250);
+        setDictationReady(true);
+        setDictationStatus(
+          mode === 'live' ? '/voice live • Recording…' : '/voice dictate • Recording…',
+        );
+        return;
+      } catch (err) {
+        stopMicCapture();
+        setIsDictating(false);
+        setDictationReady(false);
+        setSpeechError(
+          err instanceof Error
+            ? err.message
+            : 'Microphone permission denied. Allow microphone access in system/app settings.',
+        );
+        return;
+      }
+    }
+
+    // Path 2: Desktop Windows Native Speech / Browser Web Speech fallback (zero API keys)
+    const speechApi = getStudyAPI().speech;
     if (!speechApi) {
-      setSpeechError('Voice dictation requires the Electron desktop app.');
+      setSpeechError('Add a Gemini or Groq API key in AI Keys for /voice here.');
       return;
     }
 
     try {
+      voiceBackendRef.current = isElectronDesktop() ? 'windows' : 'web';
+      setVoiceEngineLabel(isElectronDesktop() ? 'Windows Voice' : 'Device Voice');
       setIsDictating(true);
       setDictationReady(false);
-      setDictationStatus('Opening microphone & loading Whisper…');
+      setDictationStatus(
+        isElectronDesktop() ? 'Starting Windows Voice…' : 'Starting Device Voice…',
+      );
 
       const startRes = await speechApi.start();
       if (!startRes.ok) {
         setIsDictating(false);
-        setSpeechError(startRes.error || 'Could not start Whisper dictation.');
+        setSpeechError(startRes.error || 'Could not start voice dictation.');
         return;
       }
       if (startRes.alreadyReady) {
         setDictationReady(true);
-        setDictationStatus('Whisper (base.en) • Live typing…');
+        setDictationStatus(
+          mode === 'live' ? '/voice live • Speak now…' : '/voice dictate • Speak now…',
+        );
       }
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      micStreamRef.current = stream;
-
-      const audioCtx = new AudioContext();
-      audioCtxRef.current = audioCtx;
-      const source = audioCtx.createMediaStreamSource(stream);
-      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
-
-      let lastMeterTick = 0;
-      processor.onaudioprocess = (event) => {
-        if (!isDictatingRef.current) return;
-        const floatSamples = event.inputBuffer.getChannelData(0);
-        const pcm16 = new Int16Array(floatSamples.length);
-        let sumSq = 0;
-        for (let i = 0; i < floatSamples.length; i++) {
-          const s = Math.max(-1, Math.min(1, floatSamples[i]));
-          sumSq += s * s;
-          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-
-        const now = performance.now();
-        if (now - lastMeterTick > 100) {
-          lastMeterTick = now;
-          const rms = Math.sqrt(sumSq / Math.max(1, floatSamples.length));
-          setMicLevel(Math.min(100, Math.round(rms * 400)));
-        }
-
-        const bytes = new Uint8Array(pcm16.buffer);
-        let binary = '';
-        for (let i = 0; i < bytes.length; i++) {
-          binary += String.fromCharCode(bytes[i]);
-        }
-        speechApi.pushPcm(btoa(binary), audioCtx.sampleRate);
-      };
-
-      const silentGain = audioCtx.createGain();
-      silentGain.gain.value = 0;
-      source.connect(processor);
-      processor.connect(silentGain);
-      silentGain.connect(audioCtx.destination);
     } catch (err) {
-      stopMicCapture();
       setIsDictating(false);
       setDictationReady(false);
       setSpeechError(
-        err instanceof Error ? err.message : 'Microphone permission or audio capture failed.',
+        err instanceof Error ? err.message : 'Could not initialize /voice session.',
       );
     }
+  };
+
+  const toggleDictation = () => {
+    void startVoiceSession(voiceMode);
   };
 
   const composerText = interimSpeech
@@ -489,7 +2010,16 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        toggleDictation();
+        void startVoiceSession();
+      } else if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void startVoiceSession('dictate');
+      } else if (e.key === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void startVoiceSession('live');
+      } else if (e.key === 'Escape' && isDictatingRef.current) {
+        e.preventDefault();
+        void finishVoiceSession({ cancel: true });
       }
     };
     window.addEventListener('keydown', onKey);
@@ -500,7 +2030,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     payload: { name?: string; sourcePath?: string; base64DataUrl?: string },
     previewHint?: string,
   ) => {
-    const fsApi = window.studyAPI?.fs;
+    const fsApi = getStudyAPI().fs;
     if (!fsApi?.saveUploadedPhoto) return;
     try {
       const saved = await fsApi.saveUploadedPhoto(payload);
@@ -540,8 +2070,12 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   };
 
   const handlePickPhotos = async () => {
-    if (isStreaming || !window.studyAPI?.dialog?.pickImages) return;
-    const paths = await window.studyAPI.dialog.pickImages();
+    if (isStreaming) return;
+    if (!isElectronDesktop()) {
+      mobilePhotoInputRef.current?.click();
+      return;
+    }
+    const paths = await getStudyAPI().dialog.pickImages();
     for (const p of paths) {
       const name = p.split(/[\\/]/).pop() || 'photo.png';
       await attachSavedPhoto({ name, sourcePath: p });
@@ -570,14 +2104,18 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = composerText.trim();
-    if ((!trimmed && attachedPhotos.length === 0) || isStreaming) return;
     if (isDictating) {
-      stopMicCapture();
-      window.studyAPI?.speech?.stop().catch(() => {});
-      setIsDictating(false);
-      setDictationReady(false);
-      setInterimSpeech('');
+      void finishVoiceSession({ cancel: false });
+      return;
     }
+    const voiceCmd = trimmed.match(/^\/voice(?:\s+(dictate|live))?$/i);
+    if (voiceCmd && !isStreaming) {
+      setDraft('');
+      setInterimSpeech('');
+      void startVoiceSession(voiceCmd[1]?.toLowerCase() === 'live' ? 'live' : 'dictate');
+      return;
+    }
+    if ((!trimmed && attachedPhotos.length === 0) || isStreaming) return;
     const photoLines = attachedPhotos.map((p) => {
       const ocrNote = p.ocrText?.trim()
         ? ` | OCR Text: "${p.ocrText.replace(/\s+/g, ' ').slice(0, 500)}"`
@@ -760,14 +2298,14 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
           e.stopPropagation();
           setIsChatDragOver(false);
           for (const img of imageFiles) {
-            const droppedPath = window.studyAPI?.getDroppedFilePath?.(img);
+            const droppedPath = getStudyAPI().getDroppedFilePath?.(img);
             if (droppedPath) {
               await attachSavedPhoto({ name: img.name, sourcePath: droppedPath });
             }
           }
         }
       }}
-      className="relative z-10 flex min-w-0 flex-1 flex-col bg-transparent"
+      className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent"
     >
       {isChatDragOver && (
         <div className="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#38bdf8] bg-[#08080a]/85 backdrop-blur-sm">
@@ -782,7 +2320,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
         </div>
       )}
       {/* Multi-Thread Unit Tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto border-b border-white/[0.07] bg-[#121317]/88 px-4 py-2 backdrop-blur-xl">
+      <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.07] bg-[#121317]/88 px-3 py-2 backdrop-blur-xl sm:px-4">
         {threads.map((t) => {
           const isCur = t.id === activeThreadId;
           return (
@@ -827,19 +2365,19 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
         </button>
       </div>
 
-      {/* Chat Toolbar */}
-      <header className="relative z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] bg-[#121317]/82 px-4 py-2.5 backdrop-blur-xl">
-        <div className="flex min-w-0 items-center gap-2.5">
+      {/* Chat Toolbar (Single compact scrollable strip on phone; wrapped cleanly on desktop) */}
+      <header className="no-scrollbar relative z-20 flex shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b border-white/[0.07] bg-[#121317]/82 px-3 py-2 backdrop-blur-xl sm:px-4 sm:py-2.5 md:flex-wrap md:overflow-visible">
+        <div className="flex shrink-0 items-center gap-2 md:min-w-0">
           <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 py-1 font-sans text-xs font-medium text-[#7aa8ff]">
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            <span className="max-w-[180px] truncate">{activeTopic ? activeTopic.title : projectName}</span>
+            <span className="max-w-[130px] truncate sm:max-w-[180px]">{activeTopic ? activeTopic.title : projectName}</span>
           </div>
           <span className="hidden font-sans text-xs font-medium tabular-nums text-[#71717a] xl:inline">
             {selectedSourceCount} sources
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 md:flex-wrap">
           {/* Study Activity Mode (Socratic / PYQ Grader / Viva) */}
           <div className="flex rounded-xl border border-white/[0.08] bg-[#0c0d11] p-0.5 text-[11px]">
             <button
@@ -952,21 +2490,33 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             <span>{tokenSaver ? 'Saver On' : 'Full'}</span>
           </button>
 
-          {/* Shadcn agy Model Selector */}
+          {/* Shadcn Model Selector + AI Engine Settings */}
           <Select
             value={selectedModel}
             onValueChange={onChangeModel}
             align="right"
             icon={<Cpu className="h-3.5 w-3.5" />}
-            title="Background agy CLI model"
+            title="Select AI Model"
             options={[
-              { value: '', label: 'agy default', description: 'Workspace default reasoning model' },
+              { value: '', label: 'Engine default', description: 'Active engine default model' },
               ...models.map((m) => ({
                 value: m.slug,
                 label: m.name,
               })),
             ]}
           />
+
+          {onOpenAiSettings && (
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-[11.5px] font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white"
+              title="AI Engine & API Keys (agy CLI / Gemini API / Groq / Ollama)"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[#6094ff]" />
+              <span className="hidden xl:inline">Engine</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -981,7 +2531,14 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
       </header>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-3 py-4 sm:px-5 md:px-7">
+      <div
+        ref={messagesScrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5 md:px-7"
+      >
         {messages.length === 0 ? (
           <div className="animate-scale-in mx-auto mt-6 max-w-xl rounded-3xl border border-white/15 bg-[#0b0d14]/82 p-6 shadow-xl backdrop-blur-xl sm:mt-10 sm:p-7">
             <div className="flex items-center gap-2 font-sans text-xs font-semibold tracking-wide text-[#38bdf8]">
@@ -1019,6 +2576,13 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             {messages.map((msg) => (
               <div
                 key={msg.id}
+                data-doubt-source={
+                  msg.role === 'user'
+                    ? 'Your Question'
+                    : activeTopic?.title
+                      ? `Mentor Chat • ${activeTopic.title}`
+                      : 'Mentor Chat'
+                }
                 className={`animate-slide-up rounded-2xl border p-4 shadow-sm transition-colors duration-200 sm:p-5 ${
                   msg.role === 'user'
                     ? 'ml-auto max-w-[92%] border-[#38bdf8]/35 bg-gradient-to-br from-[#1e3fd8]/25 via-[#2552f5]/15 to-[#38bdf8]/10 text-[#f5f5f4] backdrop-blur-md sm:max-w-[85%]'
@@ -1117,7 +2681,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
       </div>
 
       {/* Input Composer */}
-      <div className="border-t border-white/10 bg-[#0b0d14]/80 px-3 py-2.5 backdrop-blur-xl sm:px-5 md:px-7 md:py-3">
+      <div className="shrink-0 border-t border-white/10 bg-[#0b0d14]/80 px-3 py-2.5 backdrop-blur-xl sm:px-5 md:px-7 md:py-3">
         <div className="mx-auto max-w-3xl space-y-2">
           {focusedRefs.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1150,7 +2714,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
           )}
 
           {messages.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap">
               {quickActions.map((qa) => {
                 const Icon = qa.icon;
                 return (
@@ -1159,9 +2723,9 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                     type="button"
                     disabled={isStreaming}
                     onClick={() => onSendMessage(qa.prompt)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[#27272a] bg-[#08080a] px-2.5 py-1 text-[11px] text-[#d4d4d8] transition hover:border-[#38bdf8]/60 hover:text-[#38bdf8] disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/[0.09] bg-[#121317] px-2.5 py-1 text-[11px] font-medium text-[#d4d4d8] transition hover:border-[#4f7cff]/60 hover:text-white disabled:opacity-40"
                   >
-                    <Icon className="h-3 w-3 text-[#38bdf8]" />
+                    <Icon className="h-3 w-3 text-[#6094ff]" />
                     <span>{qa.label}</span>
                   </button>
                 );
@@ -1169,36 +2733,68 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             </div>
           )}
 
-          {(isDictating || speechError) && (
+          {(isDictating || isTranscribing || speechError) && (
             <div
-              className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
                 speechError
                   ? 'border-red-500/35 bg-red-500/10 text-red-300'
-                  : 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                  : isTranscribing
+                    ? 'border-[#4f7cff]/40 bg-[#4f7cff]/12 text-[#93c5fd]'
+                    : voiceMode === 'live'
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                      : 'border-rose-500/35 bg-rose-500/10 text-rose-200'
               }`}
             >
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 {speechError ? (
                   <>
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
                     <span className="truncate">{speechError}</span>
+                    {onOpenAiSettings && /api key|ai keys/i.test(speechError) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSpeechError(null);
+                          onOpenAiSettings();
+                        }}
+                        className="shrink-0 rounded-md border border-[#4f7cff]/40 bg-[#4f7cff]/20 px-2 py-0.5 text-[10.5px] font-medium text-[#93c5fd] hover:bg-[#4f7cff]/30"
+                      >
+                        AI Keys
+                      </button>
+                    )}
+                  </>
+                ) : isTranscribing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#6094ff]" />
+                    <span className="font-mono text-[11px]">{dictationStatus}</span>
                   </>
                 ) : (
                   <>
-                    <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-rose-400" />
-                    <span className="font-mono text-[11px] text-rose-300">
-                      {dictationReady ? dictationStatus : dictationStatus}
+                    <span
+                      className={`h-2 w-2 shrink-0 animate-ping rounded-full ${
+                        voiceMode === 'live' ? 'bg-emerald-400' : 'bg-rose-400'
+                      }`}
+                    />
+                    <span className="shrink-0 rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] font-medium text-white">
+                      {voiceEngineLabel}
+                    </span>
+                    <span className="hidden truncate font-mono text-[11px] sm:inline">
+                      {dictationStatus}
                     </span>
                     {dictationReady && (
-                      <div className="flex items-center gap-1">
-                        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[#27272a]">
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[#27272a]">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-rose-400 to-[#38bdf8] transition-all duration-150"
+                            className={`h-full rounded-full transition-all duration-100 ${
+                              voiceMode === 'live'
+                                ? 'bg-gradient-to-r from-emerald-400 to-[#38bdf8]'
+                                : 'bg-gradient-to-r from-rose-400 to-[#38bdf8]'
+                            }`}
                             style={{ width: `${Math.min(100, Math.max(8, micLevel * 2))}%` }}
                           />
                         </div>
                         <span className="font-mono text-[10px] text-[#a1a1aa]">
-                          {micLevel > 1 ? 'Voice' : 'Speak clearly'}
+                          {formatTimer(voiceElapsedSec)}
                         </span>
                       </div>
                     )}
@@ -1210,16 +2806,99 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                   </>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (speechError) setSpeechError(null);
-                  else toggleDictation();
-                }}
-                className="shrink-0 text-[10.5px] font-medium text-[#a1a1aa] hover:text-white"
-              >
-                {speechError ? 'Dismiss' : 'Stop (Ctrl+M)'}
-              </button>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!speechError && !isTranscribing && (
+                  <>
+                    <div className="flex items-center rounded-lg border border-white/[0.1] bg-[#0d0e12]/80 p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setVoiceMode('dictate')}
+                        className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                          voiceMode === 'dictate'
+                            ? 'bg-rose-500/25 text-rose-200'
+                            : 'text-[#9ca3af] hover:text-white'
+                        }`}
+                        title="Dictate into prompt box (F5)"
+                      >
+                        Dictate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVoiceMode('live')}
+                        className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition ${
+                          voiceMode === 'live'
+                            ? 'bg-emerald-500/25 text-emerald-200'
+                            : 'text-[#9ca3af] hover:text-white'
+                        }`}
+                        title="Auto-send voice prompt when finished (F6)"
+                      >
+                        <Radio className="h-2.5 w-2.5" />
+                        <span>Live</span>
+                      </button>
+                    </div>
+
+                    {voiceMode === 'live' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVoiceAutoRead((v) => {
+                            if (v) {
+                              try {
+                                window.speechSynthesis?.cancel();
+                              } catch {
+                                // ignore
+                              }
+                            }
+                            return !v;
+                          });
+                        }}
+                        className={`rounded-lg border p-1 transition ${
+                          voiceAutoRead
+                            ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
+                            : 'border-white/[0.1] bg-white/[0.04] text-[#9ca3af] hover:text-white'
+                        }`}
+                        title={voiceAutoRead ? 'Auto-read tutor reply ON' : 'Auto-read tutor reply OFF'}
+                      >
+                        {voiceAutoRead ? (
+                          <Volume2 className="h-3 w-3" />
+                        ) : (
+                          <VolumeX className="h-3 w-3" />
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => void finishVoiceSession({ cancel: false })}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/20 px-2 py-1 text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                      title="Finish & transcribe (Enter / F5)"
+                    >
+                      <Check className="h-3 w-3" />
+                      <span>{voiceMode === 'live' ? 'Send' : 'Done'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void finishVoiceSession({ cancel: true })}
+                      className="rounded-lg border border-white/[0.1] bg-white/[0.04] p-1 text-[#a1a1aa] hover:text-white"
+                      title="Cancel (Esc)"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
+
+                {speechError && (
+                  <button
+                    type="button"
+                    onClick={() => setSpeechError(null)}
+                    className="shrink-0 text-[10.5px] font-medium text-[#a1a1aa] hover:text-white"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1271,51 +2950,27 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="flex items-end gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              onClick={handlePickPhotos}
-              disabled={isStreaming}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#27272a] bg-[#08080a] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#38bdf8]/60 hover:text-[#38bdf8] active:scale-[0.97] disabled:opacity-40 sm:px-3"
-              title="Upload Photo / Handwritten Notes (or Ctrl+V paste image)"
-            >
-              <ImagePlus className="h-3.5 w-3.5 text-[#10b981]" />
-              <span className="hidden md:inline">Photo</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenScratchpad}
-              disabled={isStreaming}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#27272a] bg-[#08080a] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#38bdf8]/60 hover:text-[#38bdf8] active:scale-[0.97] disabled:opacity-40 sm:px-3"
-              title="Open Diagram Sketch & Trace Table Scratchpad"
-            >
-              <PenTool className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">Scratchpad</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleDictation}
-              disabled={isStreaming}
-              className={`flex h-11 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-40 sm:px-3 ${
-                isDictating
-                  ? 'border-rose-500/60 bg-rose-500/20 text-rose-200 shadow-[0_0_16px_rgba(244,63,94,0.22)]'
-                  : 'border-[#27272a] bg-[#08080a] text-[#d4d4d8] hover:border-[#38bdf8]/60 hover:text-[#38bdf8]'
-              }`}
-              title={
-                isDictating
-                  ? 'Stop Talk-to-Type dictation (Ctrl+M)'
-                  : 'Talk to Type — Whisper voice dictation (Ctrl+M)'
-              }
-            >
-              {isDictating ? (
-                <MicOff className="h-3.5 w-3.5 text-rose-400 animate-pulse" />
-              ) : (
-                <Mic className="h-3.5 w-3.5 text-[#38bdf8]" />
-              )}
-              <span className="hidden lg:inline">{isDictating ? 'Stop' : 'Speak'}</span>
-            </button>
+          <form onSubmit={handleSubmit} className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
+            <input
+              ref={mobilePhotoInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = '';
+                for (const file of files) {
+                  const reader = new FileReader();
+                  reader.onload = async () => {
+                    if (typeof reader.result === 'string') {
+                      await attachSavedPhoto({ name: file.name, base64DataUrl: reader.result }, reader.result);
+                    }
+                  };
+                  reader.readAsDataURL(file);
+                }
+              }}
+            />
 
             <textarea
               rows={2}
@@ -1331,29 +2986,78 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                   handleSubmit();
                 }
               }}
-              placeholder="Write your approach, upload/paste a photo, or press Speak... (Enter to send)"
-              className="max-h-40 min-h-[46px] min-w-0 flex-1 resize-y rounded-xl border border-[#27272a] bg-[#08080a] px-3 py-2.5 text-sm text-[#f5f5f4] placeholder-[#52525b] transition focus:border-[#38bdf8] focus:ring-2 focus:ring-[#38bdf8]/20 focus:outline-none sm:px-3.5"
+              placeholder="Write your approach, /voice, or press F5 to Speak..."
+              className="order-1 max-h-36 min-h-[44px] min-w-0 flex-1 basis-[calc(100%-86px)] resize-y rounded-xl border border-white/[0.1] bg-[#0d0e12] px-3 py-2.5 text-sm text-[#f5f5f4] placeholder-[#6b7280] transition focus:border-[#4f7cff] focus:ring-2 focus:ring-[#4f7cff]/20 focus:outline-none sm:order-2 sm:basis-auto sm:px-3.5"
             />
 
-            {isStreaming ? (
+            <div className="order-2 shrink-0 sm:order-3">
+              {isStreaming ? (
+                <button
+                  type="button"
+                  onClick={onStopStreaming}
+                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/15 px-3.5 text-xs font-semibold text-red-300 transition-all hover:bg-red-500/25 active:scale-[0.97] sm:px-4"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!composerText.trim() && attachedPhotos.length === 0}
+                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-3.5 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_12px_rgba(50,88,216,0.4)] transition-all hover:brightness-110 active:scale-[0.97] disabled:opacity-40 disabled:shadow-none sm:px-4"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Send</span>
+                </button>
+              )}
+            </div>
+
+            <div className="order-3 flex w-full items-center gap-1.5 sm:order-1 sm:w-auto sm:gap-2">
               <button
                 type="button"
-                onClick={onStopStreaming}
-                className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/15 px-3 text-xs font-semibold text-red-300 transition-all hover:bg-red-500/25 active:scale-[0.97] sm:px-4"
+                onClick={handlePickPhotos}
+                disabled={isStreaming}
+                className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3"
+                title="Upload Photo / Handwritten Notes"
               >
-                <Square className="h-3.5 w-3.5 fill-current" />
-                <span className="hidden sm:inline">Stop</span>
+                <ImagePlus className="h-3.5 w-3.5 text-[#34d399]" />
+                <span>Photo</span>
               </button>
-            ) : (
+
               <button
-                type="submit"
-                disabled={!composerText.trim() && attachedPhotos.length === 0}
-                className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1e3fd8] via-[#2552f5] to-[#38bdf8] px-3 text-xs font-semibold text-white shadow-[0_2px_14px_rgba(30,63,216,0.45),inset_0_1px_0_rgba(255,255,255,0.3)] transition-all hover:brightness-110 active:scale-[0.97] disabled:opacity-40 disabled:shadow-none sm:px-4"
+                type="button"
+                onClick={onOpenScratchpad}
+                disabled={isStreaming}
+                className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3"
+                title="Open Diagram Sketch & Trace Table Scratchpad"
               >
-                <Send className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Send</span>
+                <PenTool className="h-3.5 w-3.5 text-[#8b94a5]" />
+                <span>Sketch</span>
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={toggleDictation}
+                disabled={isStreaming || isTranscribing}
+                className={`flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3 ${
+                  isDictating
+                    ? 'border-rose-500/60 bg-rose-500/20 text-rose-200 shadow-[0_0_16px_rgba(244,63,94,0.22)]'
+                    : isTranscribing
+                      ? 'border-[#4f7cff]/50 bg-[#4f7cff]/20 text-[#93c5fd]'
+                      : 'border-white/[0.09] bg-white/[0.04] text-[#d4d4d8] hover:border-[#4f7cff]/50 hover:text-white'
+                }`}
+                title="Voice input (/voice, F5 dictate, F6 live)"
+              >
+                {isTranscribing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6094ff]" />
+                ) : isDictating ? (
+                  <MicOff className="h-3.5 w-3.5 animate-pulse text-rose-400" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5 text-[#6094ff]" />
+                )}
+                <span>{isTranscribing ? 'Wait…' : isDictating ? 'Done' : 'Speak'}</span>
+              </button>
+            </div>
           </form>
         </div>
       </div>

@@ -7,10 +7,12 @@ import {
   computeRoadmapStats,
   extractSubtreeFromGlobal,
   findUnrecognizedTopicSuggestions,
+  formatRoadmapForPrompt,
   mergeRoadmapNodes,
   recoverRoadmapFromMessages,
   removeTopicFromTree,
   renameTopicInTree,
+  setNodeStatusWithHierarchy,
   syncTopicStatusByTitle,
 } from '../roadmapUtils';
 
@@ -156,5 +158,64 @@ describe('roadmapUtils', () => {
       },
     ];
     expect(recoverRoadmapFromMessages(msgs)).toHaveLength(1);
+  });
+
+  it('propagates in_progress upward to ancestors and derived downward to descendants', () => {
+    const hierarchy: StudyTopicNode[] = [
+      {
+        id: 'u1',
+        title: 'Unit 1: Cyber Security',
+        level: 'unit',
+        status: 'pending',
+        children: [
+          {
+            id: 't1',
+            title: 'Cyber Security Fundamentals',
+            level: 'topic',
+            status: 'pending',
+            children: [
+              {
+                id: 's1',
+                title: 'CIA Triad',
+                level: 'subtopic',
+                status: 'pending',
+                children: [
+                  { id: 'ss1', title: 'Confidentiality', level: 'subsubtopic', status: 'pending', children: [] },
+                  { id: 'ss2', title: 'Integrity', level: 'subsubtopic', status: 'pending', children: [] },
+                ],
+              },
+            ],
+          },
+          {
+            id: 't2',
+            title: 'Classifications',
+            level: 'topic',
+            status: 'pending',
+            children: [],
+          },
+        ],
+      },
+    ];
+
+    // Marking subsubtopic ss1 active marks ss1 -> s1 -> t1 -> u1 active, leaving sibling t2 & ss2 pending
+    const activated = setNodeStatusWithHierarchy(hierarchy, 'ss1', 'in_progress');
+    expect(activated[0].status).toBe('in_progress');
+    expect(activated[0].children[0].status).toBe('in_progress');
+    expect(activated[0].children[0].children[0].status).toBe('in_progress');
+    expect(activated[0].children[0].children[0].children[0].status).toBe('in_progress');
+    expect(activated[0].children[0].children[0].children[1].status).toBe('pending');
+    expect(activated[0].children[1].status).toBe('pending');
+
+    // Marking topic t1 derived cascades down to s1, ss1, and ss2
+    const derivedTopic = setNodeStatusWithHierarchy(activated, 't1', 'derived');
+    expect(derivedTopic[0].children[0].status).toBe('derived');
+    expect(derivedTopic[0].children[0].children[0].status).toBe('derived');
+    expect(derivedTopic[0].children[0].children[0].children[0].status).toBe('derived');
+    expect(derivedTopic[0].children[0].children[0].children[1].status).toBe('derived');
+    expect(derivedTopic[0].children[1].status).toBe('pending');
+
+    const promptText = formatRoadmapForPrompt(derivedTopic, 't2');
+    expect(promptText).toContain('[DERIVED] (subsubtopic) Confidentiality');
+    expect(promptText).toContain('Classifications <-- CURRENT');
   });
 });

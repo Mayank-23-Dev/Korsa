@@ -213,3 +213,104 @@ export interface SpeechEventPayload {
   level?: number;
   error?: string;
 }
+
+export type TtsVoiceProvider = 'edge-neural' | 'gemini-tts' | 'groq-orpheus' | 'onecore';
+
+export interface TtsVoiceInfo {
+  id: string;
+  name: string;
+  lang: string;
+  gender?: string;
+  provider?: TtsVoiceProvider;
+  badge?: string;
+}
+
+export interface TtsSpeakResult {
+  ok: boolean;
+  wavBase64?: string;
+  audioBase64?: string;
+  mimeType?: string;
+  cues?: Array<{ startMs: number; text: string }>;
+  provider?: TtsVoiceProvider;
+  error?: string;
+}
+
+export interface TtsEngagingScriptResult {
+  ok: boolean;
+  script?: string;
+  engine?: string;
+  error?: string;
+}
+
+export type AiEngineType = 'agy' | 'gemini' | 'openai-compat';
+
+export interface AiProviderConfig {
+  activeEngine: AiEngineType;
+  geminiApiKey: string;
+  geminiModel: string;
+  openaiBaseUrl: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  shareKeysWithPhone: boolean;
+}
+
+export interface PairedDeviceInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export interface CompanionPairInfo {
+  enabled: boolean;
+  port: number;
+  urls: string[];
+  token: string;
+  code: string;
+  projectId?: string;
+  projectName?: string;
+  expiresAt: string;
+  qrPayload: string;
+  qrDataUrl: string;
+  devices: PairedDeviceInfo[];
+}
+
+export interface SyncFileEntry {
+  relPath: string;
+  name: string;
+  ext: string;
+  sizeBytes: number;
+}
+
+export interface MobileSyncedSessionPayload {
+  threads?: ChatThread[];
+  flashcards?: FlashcardItem[];
+  annotations?: ReaderAnnotation[];
+  notes?: StudyNoteItem[];
+  roadmap?: StudyTopicNode[];
+}
+
+export interface CourseSyncBundle {
+  project: StudyProject;
+  tree: FileNode[];
+  session: {
+    threads: ChatThread[];
+    activeThreadId?: string;
+    flashcards: FlashcardItem[];
+    annotations: ReaderAnnotation[];
+    notes: StudyNoteItem[];
+  };
+  sourceIndex: SourceIndex | null;
+  files: SyncFileEntry[];
+  syncedAt: string;
+}
+
+export interface CliAccountStatus {
+  installed: boolean;
+  version?: string;
+  signedIn: boolean;
+  modelCount: number;
+  accountLabel?: string;
+  gcpProject?: string;
+  message?: string;
+}

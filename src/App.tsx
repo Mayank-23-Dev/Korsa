@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Database,
@@ -9,12 +9,32 @@ import {
   Search,
   Layers,
   NotebookPen,
+  QrCode,
+  SlidersHorizontal,
+  Smartphone,
+  Terminal,
+  Minus,
+  Maximize2,
+  Minimize2,
+  X,
+  MessageSquare,
+  Folder,
+  ListTree,
 } from 'lucide-react';
+import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
+import { parseKorsaQrInput } from '@/components/ConnectPhoneModal';
+import {
+  getMobilePairConnection,
+  saveMobileAiConfig,
+  saveMobilePairConnection,
+  syncCourseFromLaptop,
+} from '@/lib/mobileVault';
 import type {
   AgyModelInfo,
   AgyStreamPayload,
   ChatMessage,
   ChatThread,
+  CliAccountStatus,
   DiagramRef,
   ExamMarkTier,
   FileNode,
@@ -27,6 +47,7 @@ import type {
   StudyNoteItem,
   StudyProject,
   StudyTopicNode,
+  TopicStatus,
 } from '@/types/study';
 import { ProjectLauncher } from '@/components/ProjectLauncher';
 import { SourceTreeSidebar } from '@/components/SourceTreeSidebar';
@@ -37,6 +58,14 @@ import { FlashcardDeckModal } from '@/components/FlashcardDeckModal';
 import { GlobalSearchModal } from '@/components/GlobalSearchModal';
 import { ScratchpadDrawer } from '@/components/ScratchpadDrawer';
 import { NotesDrawer } from '@/components/NotesDrawer';
+import { ConnectPhoneModal } from '@/components/ConnectPhoneModal';
+import { AiEngineSettingsModal } from '@/components/AiEngineSettingsModal';
+import { CliAccountModal } from '@/components/CliAccountModal';
+import {
+  DoubtChatOverlay,
+  SelectionAskDoubtFloater,
+  type DoubtTarget,
+} from '@/components/DoubtChatOverlay';
 import { Particles } from '@/components/ui/background-particles';
 import { buildSocraticMentorPrompt } from '@/prompts/socraticMentorPrompt';
 import { parseMentorContent, type ParsedDiagramToken } from '@/utils/citationParser';
@@ -44,8 +73,10 @@ import {
   cloneTopicNodes,
   cycleNodeStatusInTree,
   extractSubtreeFromGlobal,
+  findTopicPathByIdOrTitle,
   mergeRoadmapNodes,
   recoverRoadmapFromMessages,
+  setNodeStatusWithHierarchy,
   syncTopicStatusByTitle,
 } from '@/utils/roadmapUtils';
 import {
@@ -71,7 +102,7 @@ function makeGlobalThread(): ChatThread {
     title: 'Global Chat',
     isGlobal: true,
     messages: [],
-    mentorMode: 'strict-socratic',
+    mentorMode: 'guided-auto-standard',
     studyMode: 'socratic',
     pyqMarks: '5',
     roadmapScope: 'global',
@@ -86,7 +117,7 @@ function makeThread(title = 'Study Chat', topicId?: string): ChatThread {
     title,
     topicId,
     messages: [],
-    mentorMode: 'strict-socratic',
+    mentorMode: 'guided-auto-standard',
     studyMode: 'socratic',
     pyqMarks: '5',
     roadmapScope: 'thread',
@@ -130,7 +161,7 @@ export const App: React.FC = () => {
   const [notes, setNotes] = useState<StudyNoteItem[]>([]);
 
   const [isStreaming, setIsStreaming] = useState(false);
-  const [mentorMode, setMentorMode] = useState<MentorMode>('strict-socratic');
+  const [mentorMode, setMentorMode] = useState<MentorMode>('guided-auto-standard');
   const [studyMode, setStudyMode] = useState<StudyActivityMode>('socratic');
   const [pyqMarks, setPyqMarks] = useState<ExamMarkTier>('5');
   const [models, setModels] = useState<AgyModelInfo[]>([]);
@@ -139,8 +170,12 @@ export const App: React.FC = () => {
 
   const [isLauncherBusy, setIsLauncherBusy] = useState(false);
   const [isIndexing, setIsIndexing] = useState(false);
-  const [showLeftSidebar, setShowLeftSidebar] = useState(true);
-  const [showRightRoadmap, setShowRightRoadmap] = useState(true);
+  const [showLeftSidebar, setShowLeftSidebar] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
+  const [showRightRoadmap, setShowRightRoadmap] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(308);
   const [rightRoadmapWidth, setRightRoadmapWidth] = useState(328);
   const [splitReaderWidth, setSplitReaderWidth] = useState(460);
@@ -155,6 +190,17 @@ export const App: React.FC = () => {
   const [showNotes, setShowNotes] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showScratchpad, setShowScratchpad] = useState(false);
+  const [showConnectPhone, setShowConnectPhone] = useState(false);
+  const [doubtTarget, setDoubtTarget] = useState<DoubtTarget | null>(null);
+  const [qrTargetProject, setQrTargetProject] = useState<StudyProject | null>(null);
+  const [showAiSettings, setShowAiSettings] = useState(false);
+  const [showCliAccount, setShowCliAccount] = useState(false);
+  const [cliStatus, setCliStatus] = useState<CliAccountStatus | null>(null);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+  );
+  const [mobileTab, setMobileTab] = useState<'chat' | 'sources' | 'roadmap'>('chat');
 
   const activeProjectRef = useRef<StudyProject | null>(null);
   activeProjectRef.current = activeProject;
@@ -171,8 +217,8 @@ export const App: React.FC = () => {
 
   const logClick = useCallback((action: string, detail?: Record<string, unknown>) => {
     const proj = activeProjectRef.current;
-    if (!proj || !window.studyAPI) return;
-    window.studyAPI.projects.logActivity(proj.id, action, detail).catch(() => {});
+    if (!proj) return;
+    getStudyAPI().projects.logActivity(proj.id, action, detail).catch(() => {});
   }, []);
 
   const activeThread = useMemo(
@@ -197,7 +243,7 @@ export const App: React.FC = () => {
     const onBeforeUnload = () => {
       const snap = latestSessionPayloadRef.current;
       if (snap && hydratedProjectIdRef.current === snap.projectId) {
-        window.studyAPI?.projects.saveSession(snap.projectId, snap.payload);
+        getStudyAPI().projects.saveSession(snap.projectId, snap.payload);
       }
     };
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -227,8 +273,7 @@ export const App: React.FC = () => {
 
   // Subscribe to background agy stream events
   useEffect(() => {
-    if (!window.studyAPI) return;
-    const unsubscribe = window.studyAPI.agy.onStreamEvent((payload: AgyStreamPayload) => {
+    const unsubscribe = getStudyAPI().agy.onStreamEvent((payload: AgyStreamPayload) => {
       const proj = activeProjectRef.current;
       if (!proj) return;
       const prefix = `proj-${proj.id}-`;
@@ -287,9 +332,49 @@ export const App: React.FC = () => {
           const incomingMap = parsedResult.roadmap;
           setGlobalRoadmap((prevGlobal) => {
             const mergedGlobal = mergeRoadmapNodes(prevGlobal, incomingMap);
-            window.studyAPI?.projects.updateRoadmap(activeProjectRef.current!.id, mergedGlobal);
+            getStudyAPI().projects.updateRoadmap(activeProjectRef.current!.id, mergedGlobal);
             return mergedGlobal;
           });
+        }
+
+        // Auto-apply [[ROADMAP_DERIVED|...]] (cascade down) and [[ROADMAP_ACTIVE|...]] (cascade up)
+        if (
+          (parsedResult.derivedTopicTitles.length > 0 || parsedResult.activeTopicTitles.length > 0) &&
+          activeProjectRef.current
+        ) {
+          const applyAutoStatuses = (list: StudyTopicNode[]): StudyTopicNode[] => {
+            let next = list;
+            for (const dTitle of parsedResult.derivedTopicTitles) {
+              next = setNodeStatusWithHierarchy(next, dTitle, 'derived');
+            }
+            for (const aTitle of parsedResult.activeTopicTitles) {
+              next = setNodeStatusWithHierarchy(next, aTitle, 'in_progress');
+            }
+            return next;
+          };
+
+          setGlobalRoadmap((prevGlobal) => {
+            const nextGlobal = applyAutoStatuses(prevGlobal);
+            if (nextGlobal !== prevGlobal && activeProjectRef.current) {
+              getStudyAPI().projects.updateRoadmap(activeProjectRef.current.id, nextGlobal);
+            }
+            const latestActive = parsedResult.activeTopicTitles[parsedResult.activeTopicTitles.length - 1];
+            if (latestActive) {
+              const hit = findTopicPathByIdOrTitle(nextGlobal, latestActive);
+              if (hit && targetThreadId === activeThreadIdRef.current) {
+                setActiveTopic(hit.node);
+              }
+            }
+            return nextGlobal;
+          });
+
+          setThreads((prevThreads) =>
+            prevThreads.map((t) => {
+              if (!t.roadmap || t.roadmap.length === 0) return t;
+              const nextMap = applyAutoStatuses(t.roadmap);
+              return nextMap !== t.roadmap ? { ...t, roadmap: nextMap } : t;
+            }),
+          );
         }
 
         const generatedCards = parseFlashcardsFromAiResponse(
@@ -361,7 +446,7 @@ export const App: React.FC = () => {
 
   // Persist complete project session state ONLY after session hydration has completed (prevents wiping on open!)
   useEffect(() => {
-    if (!activeProject || hydratedProjectId !== activeProject.id || !window.studyAPI) return;
+    if (!activeProject || hydratedProjectId !== activeProject.id) return;
 
     const payload = {
       threads,
@@ -390,12 +475,12 @@ export const App: React.FC = () => {
     }
 
     if (!isStreaming) {
-      window.studyAPI.projects.saveSession(activeProject.id, payload);
+      getStudyAPI().projects.saveSession(activeProject.id, payload);
     } else {
       sessionSaveTimerRef.current = window.setTimeout(() => {
         sessionSaveTimerRef.current = null;
         if (hydratedProjectIdRef.current === activeProject.id) {
-          window.studyAPI?.projects.saveSession(activeProject.id, payload);
+          getStudyAPI().projects.saveSession(activeProject.id, payload);
         }
       }, 350);
     }
@@ -428,21 +513,20 @@ export const App: React.FC = () => {
   ]);
 
   const openProjectWorkspace = useCallback(async (project: StudyProject) => {
-    if (!window.studyAPI) return;
-    if (openingProjectIdRef.current === project.id) return;
+        if (openingProjectIdRef.current === project.id) return;
     openingProjectIdRef.current = project.id;
     setHydratedProjectId(null);
     hydratedProjectIdRef.current = null;
     setIsLauncherBusy(true);
     try {
-      window.studyAPI.projects.saveAppState({ lastActiveProjectId: project.id }).catch(() => {});
-      window.studyAPI.projects
+      getStudyAPI().projects.saveAppState({ lastActiveProjectId: project.id }).catch(() => {});
+      getStudyAPI().projects
         .logActivity(project.id, 'open_project', { name: project.name, rootPath: project.rootPath })
         .catch(() => {});
 
       const savedExcluded = project.excludedPaths ?? [];
       const savedLinked = project.linkedPaths ?? [];
-      const scannedTree = await window.studyAPI.fs.scanDirectory(project.rootPath, savedLinked);
+      const scannedTree = await getStudyAPI().fs.scanDirectory(project.rootPath, savedLinked);
 
       let projectDefaultSelected = project.selectedPaths;
       if (projectDefaultSelected.length === 0) {
@@ -452,10 +536,10 @@ export const App: React.FC = () => {
           .filter((f) => ['.md', '.pdf', '.txt'].includes(f.ext || ''))
           .slice(0, 25)
           .map((f) => f.relPath);
-        await window.studyAPI.projects.update(project.id, { selectedPaths: projectDefaultSelected });
+        await getStudyAPI().projects.update(project.id, { selectedPaths: projectDefaultSelected });
       }
 
-      const savedSession = await window.studyAPI.projects.readSession(project.id);
+      const savedSession = await getStudyAPI().projects.readSession(project.id);
       const rawThreads = savedSession.threads ?? [];
       const hasGlobal = rawThreads.some((t) => t.isGlobal || t.id === 'global-chat');
       const baseThreads = hasGlobal
@@ -481,7 +565,7 @@ export const App: React.FC = () => {
       });
 
       if (mergedGlobal.length !== (project.roadmap ?? []).length) {
-        await window.studyAPI.projects.updateRoadmap(project.id, mergedGlobal);
+        await getStudyAPI().projects.updateRoadmap(project.id, mergedGlobal);
       }
 
       const initialThreadId = savedSession.activeThreadId || hydratedThreads[0].id;
@@ -506,7 +590,7 @@ export const App: React.FC = () => {
       setSelectedPaths(
         initialThread.selectedPaths !== undefined ? initialThread.selectedPaths : projectDefaultSelected,
       );
-      setMentorMode(initialThread.mentorMode ?? 'strict-socratic');
+      setMentorMode(initialThread.mentorMode ?? 'guided-auto-standard');
       setStudyMode(initialThread.studyMode ?? 'socratic');
       setPyqMarks(initialThread.pyqMarks ?? '5');
       setSelectedModel(initialThread.selectedModel ?? '');
@@ -529,12 +613,12 @@ export const App: React.FC = () => {
       setHydratedProjectId(project.id);
       hydratedProjectIdRef.current = project.id;
 
-      const cachedIdx = await window.studyAPI.indexer.getIndex(project.id);
+      const cachedIdx = await getStudyAPI().indexer.getIndex(project.id);
       if (cachedIdx) {
         setSourceIndex(cachedIdx);
       } else {
         setIsIndexing(true);
-        const built = await window.studyAPI.indexer.buildIndex(
+        const built = await getStudyAPI().indexer.buildIndex(
           project.id,
           project.rootPath,
           savedLinked,
@@ -552,36 +636,126 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const api = window.studyAPI;
-    if (!api) return;
-    api.agy.listModels().then(setModels).catch(() => {});
-    api.projects
-      .list()
-      .then(async (list) => {
-        setProjects(list);
-        if (didInitialAutoOpen) return;
-        didInitialAutoOpen = true;
-        try {
-          const appState = await api.projects.readAppState();
-          if (appState.lastActiveProjectId) {
-            const target = list.find((p) => p.id === appState.lastActiveProjectId);
-            if (target) {
-              await openProjectWorkspace(target);
+    const api = getStudyAPI();
+    const boot = async () => {
+      // Auto-pair if launched via QR URL (#korsa-pair=...)
+      if (!isElectronDesktop() && window.location.hash.includes('#korsa-pair=')) {
+        const parsed = parseKorsaQrInput(window.location.href);
+        if (parsed) {
+          for (const candidateUrl of parsed.urls) {
+            const cleanUrl = candidateUrl.replace(/\/+$/, '');
+            try {
+              const res = await fetch(`${cleanUrl}/api/pair/redeem`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  token: parsed.token,
+                  code: parsed.code,
+                  deviceLabel: navigator.userAgent.includes('Android') ? 'Android Browser/App' : 'Mobile Device',
+                }),
+              });
+              if (res.ok) {
+                const data = (await res.json()) as {
+                  deviceToken: string;
+                  projectId?: string;
+                  projects?: StudyProject[];
+                  aiConfig?: Parameters<typeof saveMobileAiConfig>[0];
+                };
+                const conn = {
+                  urls: parsed.urls,
+                  activeUrl: cleanUrl,
+                  deviceToken: data.deviceToken,
+                  pairedAt: new Date().toISOString(),
+                };
+                await saveMobilePairConnection(conn);
+                if (data.aiConfig) await saveMobileAiConfig(data.aiConfig);
+                const targets = data.projectId
+                  ? [data.projectId]
+                  : (data.projects ?? []).map((p) => p.id);
+                for (const pid of targets) {
+                  await syncCourseFromLaptop(conn, pid);
+                }
+                window.history.replaceState(null, '', window.location.pathname);
+                if (targets[0]) {
+                  await api.projects.saveAppState({ lastActiveProjectId: targets[0] });
+                }
+                break;
+              }
+            } catch {
+              // try next URL
             }
           }
-        } catch {
-          // non-fatal
         }
-      })
-      .catch(() => {});
+      }
+
+      api.agy.listModels().then(setModels).catch(() => {});
+      const list = await api.projects.list().catch(() => [] as StudyProject[]);
+      setProjects(list);
+
+      // Background 2-way sync on Android if laptop happens to be reachable on Wi-Fi
+      if (!isElectronDesktop() && list.length > 0) {
+        getMobilePairConnection()
+          .then(async (conn) => {
+            if (!conn) return;
+            for (const u of conn.urls) {
+              try {
+                const ping = await fetch(`${u}/api/ping`);
+                if (ping.ok) {
+                  await syncCourseFromLaptop({ ...conn, activeUrl: u }, list[0].id);
+                  setProjects(await api.projects.list());
+                  break;
+                }
+              } catch {
+                // laptop is offline, continue silently in standalone mode
+              }
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (didInitialAutoOpen) return;
+      didInitialAutoOpen = true;
+      try {
+        const appState = await api.projects.readAppState();
+        if (appState.lastActiveProjectId) {
+          const target = list.find((p) => p.id === appState.lastActiveProjectId);
+          if (target) {
+            await openProjectWorkspace(target);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+
+    void boot();
   }, [openProjectWorkspace]);
 
+  // Track Desktop Window Maximize state, mobile breakpoint & agy CLI status
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const updateViewport = () => setIsMobileViewport(mq.matches);
+    updateViewport();
+    mq.addEventListener('change', updateViewport);
+
+    if (!isElectronDesktop()) {
+      return () => mq.removeEventListener('change', updateViewport);
+    }
+    const api = getStudyAPI();
+    api.windowControls.isMaximized().then(setIsMaximized).catch(() => {});
+    const unsubMax = api.windowControls.onMaximizedChange(setIsMaximized);
+    api.cliAccount.getStatus(false).then(setCliStatus).catch(() => {});
+    return () => {
+      mq.removeEventListener('change', updateViewport);
+      unsubMax();
+    };
+  }, []);
+
   const handleCreateFromDirectory = async (dirPath: string) => {
-    if (!window.studyAPI) return;
-    setIsLauncherBusy(true);
+        setIsLauncherBusy(true);
     try {
-      const proj = await window.studyAPI.projects.createOrOpen(dirPath);
-      const updatedList = await window.studyAPI.projects.list();
+      const proj = await getStudyAPI().projects.createOrOpen(dirPath);
+      const updatedList = await getStudyAPI().projects.list();
       setProjects(updatedList);
       await openProjectWorkspace(proj);
     } finally {
@@ -590,36 +764,35 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteProject = async (projectId: string) => {
-    if (!window.studyAPI) return;
-    await window.studyAPI.projects.delete(projectId);
-    setProjects(await window.studyAPI.projects.list());
+        await getStudyAPI().projects.delete(projectId);
+    setProjects(await getStudyAPI().projects.list());
   };
 
   const handleChangeSelectedPaths = async (nextPaths: string[]) => {
     setSelectedPaths(nextPaths);
     patchActiveThread({ selectedPaths: nextPaths });
     logClick('toggle_sources', { threadId: activeThreadIdRef.current, selectedCount: nextPaths.length });
-    if (activeProject && window.studyAPI) {
-      await window.studyAPI.projects.update(activeProject.id, { selectedPaths: nextPaths });
+    if (activeProject) {
+      await getStudyAPI().projects.update(activeProject.id, { selectedPaths: nextPaths });
     }
   };
 
   const handleTogglePyqPath = async (node: FileNode) => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const isAlreadyPyq = pyqPaths.includes(node.relPath);
     const nextPyq = isAlreadyPyq
       ? pyqPaths.filter((p) => p !== node.relPath)
       : [...pyqPaths, node.relPath];
     setPyqPaths(nextPyq);
     logClick('toggle_pyq', { relPath: node.relPath, enabled: !isAlreadyPyq });
-    await window.studyAPI.projects.update(activeProject.id, { pyqPaths: nextPyq });
+    await getStudyAPI().projects.update(activeProject.id, { pyqPaths: nextPyq });
   };
 
   const handleReindex = async () => {
-    if (!activeProject || !window.studyAPI || isIndexing) return;
+    if (!activeProject || isIndexing) return;
     setIsIndexing(true);
     try {
-      const rebuilt = await window.studyAPI.indexer.buildIndex(
+      const rebuilt = await getStudyAPI().indexer.buildIndex(
         activeProject.id,
         activeProject.rootPath,
         linkedPaths,
@@ -631,8 +804,8 @@ export const App: React.FC = () => {
   };
 
   const handleRenameNode = async (node: FileNode, newName: string) => {
-    if (!activeProject || !window.studyAPI) return;
-    const res = await window.studyAPI.fs.renameEntry(
+    if (!activeProject) return;
+    const res = await getStudyAPI().fs.renameEntry(
       activeProject.id,
       activeProject.rootPath,
       node.relPath,
@@ -648,8 +821,8 @@ export const App: React.FC = () => {
       res.isDir,
     );
     setSelectedPaths(nextSelected);
-    await window.studyAPI.projects.update(activeProject.id, { selectedPaths: nextSelected });
-    const refreshedTree = await window.studyAPI.fs.scanDirectory(activeProject.rootPath, linkedPaths);
+    await getStudyAPI().projects.update(activeProject.id, { selectedPaths: nextSelected });
+    const refreshedTree = await getStudyAPI().fs.scanDirectory(activeProject.rootPath, linkedPaths);
     setTree(refreshedTree);
 
     setReaderTarget((prev) => {
@@ -675,12 +848,12 @@ export const App: React.FC = () => {
   };
 
   const handleRemoveNode = async (node: FileNode) => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const nextExcluded = Array.from(new Set([...excludedPaths, node.relPath]));
     const nextSelected = remapSelectedPaths(selectedPaths, node.relPath, null, node.isDir);
     setExcludedPaths(nextExcluded);
     setSelectedPaths(nextSelected);
-    await window.studyAPI.projects.update(activeProject.id, {
+    await getStudyAPI().projects.update(activeProject.id, {
       excludedPaths: nextExcluded,
       selectedPaths: nextSelected,
     });
@@ -696,20 +869,20 @@ export const App: React.FC = () => {
   };
 
   const handleRestoreExcludedPath = async (relPath: string) => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const nextExcluded = excludedPaths.filter((p) => p !== relPath);
     setExcludedPaths(nextExcluded);
-    await window.studyAPI.projects.update(activeProject.id, { excludedPaths: nextExcluded });
+    await getStudyAPI().projects.update(activeProject.id, { excludedPaths: nextExcluded });
   };
 
   const handleRestoreAllExcluded = async () => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     setExcludedPaths([]);
-    await window.studyAPI.projects.update(activeProject.id, { excludedPaths: [] });
+    await getStudyAPI().projects.update(activeProject.id, { excludedPaths: [] });
   };
 
   const handleAddExternalPaths = async (absPaths: string[]) => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const existingSet = new Set(linkedPaths.map((p) => p.toLowerCase()));
     const mergedLinked = [...linkedPaths];
     const newlyAdded: string[] = [];
@@ -723,7 +896,7 @@ export const App: React.FC = () => {
     if (newlyAdded.length === 0) return;
 
     setLinkedPaths(mergedLinked);
-    const refreshedTree = await window.studyAPI.fs.scanDirectory(
+    const refreshedTree = await getStudyAPI().fs.scanDirectory(
       activeProject.rootPath,
       mergedLinked,
     );
@@ -737,14 +910,14 @@ export const App: React.FC = () => {
     }
     const nextSelected = Array.from(new Set([...selectedPaths, ...extraFiles]));
     setSelectedPaths(nextSelected);
-    await window.studyAPI.projects.update(activeProject.id, {
+    await getStudyAPI().projects.update(activeProject.id, {
       linkedPaths: mergedLinked,
       selectedPaths: nextSelected,
     });
 
     setIsIndexing(true);
     try {
-      const rebuilt = await window.studyAPI.indexer.buildIndex(
+      const rebuilt = await getStudyAPI().indexer.buildIndex(
         activeProject.id,
         activeProject.rootPath,
         mergedLinked,
@@ -760,7 +933,7 @@ export const App: React.FC = () => {
     targetRelPath: string,
     position: 'before' | 'after' | 'inside',
   ) => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const visibleTree = applyVirtualLayout(
       excludeTreeNodes(tree, excludedPaths),
       virtualMoves,
@@ -777,17 +950,17 @@ export const App: React.FC = () => {
     if (!nextLayout) return;
     setVirtualMoves(nextLayout.virtualMoves);
     setVirtualOrder(nextLayout.virtualOrder);
-    await window.studyAPI.projects.update(activeProject.id, {
+    await getStudyAPI().projects.update(activeProject.id, {
       virtualMoves: nextLayout.virtualMoves,
       virtualOrder: nextLayout.virtualOrder,
     });
   };
 
   const handleResetVirtualLayout = async () => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     setVirtualMoves({});
     setVirtualOrder({});
-    await window.studyAPI.projects.update(activeProject.id, {
+    await getStudyAPI().projects.update(activeProject.id, {
       virtualMoves: {},
       virtualOrder: {},
     });
@@ -817,7 +990,7 @@ export const App: React.FC = () => {
     } else if (activeProject) {
       setSelectedPaths(activeProject.selectedPaths);
     }
-    setMentorMode(target.mentorMode ?? 'strict-socratic');
+    setMentorMode(target.mentorMode ?? 'guided-auto-standard');
     setStudyMode(target.studyMode ?? 'socratic');
     setPyqMarks(target.pyqMarks ?? '5');
     setSelectedModel(target.selectedModel ?? '');
@@ -881,13 +1054,13 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteThreads = async (threadIds: string[]) => {
-    if (!activeProject || !window.studyAPI || threadIds.length === 0) return;
+    if (!activeProject || threadIds.length === 0) return;
     const idSet = new Set(threadIds);
     const deletable = threads.filter((t) => !t.isGlobal && idSet.has(t.id));
     if (deletable.length === 0) return;
 
     for (const t of deletable) {
-      await window.studyAPI.agy.stopSession(getSessionId(activeProject.id, t.id));
+      await getStudyAPI().agy.stopSession(getSessionId(activeProject.id, t.id));
     }
     const deletableSet = new Set(deletable.map((t) => t.id));
     const remaining = threads.filter((t) => !deletableSet.has(t.id));
@@ -908,10 +1081,10 @@ export const App: React.FC = () => {
   };
 
   const handleClearGlobalChat = async () => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     const globalTh = threads.find((t) => t.isGlobal);
     if (!globalTh) return;
-    await window.studyAPI.agy.stopSession(getSessionId(activeProject.id, globalTh.id));
+    await getStudyAPI().agy.stopSession(getSessionId(activeProject.id, globalTh.id));
     logClick('clear_global_chat', { previousMessages: globalTh.messages.length });
     setThreads((prev) =>
       prev.map((t) =>
@@ -958,11 +1131,66 @@ export const App: React.FC = () => {
     logClick('toggle_token_saver', { threadId: activeThreadIdRef.current, enabled });
   };
 
+  const applyRoadmapStatusUpdate = useCallback((idOrTitle: string, status: TopicStatus) => {
+    setGlobalRoadmap((prevGlobal) => {
+      const nextGlobal = setNodeStatusWithHierarchy(prevGlobal, idOrTitle, status);
+      if (nextGlobal !== prevGlobal && activeProjectRef.current) {
+        getStudyAPI().projects.updateRoadmap(activeProjectRef.current.id, nextGlobal);
+      }
+      return nextGlobal;
+    });
+    setThreads((prevThreads) =>
+      prevThreads.map((t) => {
+        if (!t.roadmap || t.roadmap.length === 0) return t;
+        const nextMap = setNodeStatusWithHierarchy(t.roadmap, idOrTitle, status);
+        return nextMap !== t.roadmap ? { ...t, roadmap: nextMap } : t;
+      }),
+    );
+  }, []);
+
   const handleSendMessage = useCallback(
-    async (userText: string, overrideThread?: ChatThread) => {
-      if (!activeProject || !window.studyAPI || isStreaming) return;
+    async (userText: string, overrideThread?: ChatThread, options?: { mentorModeOverride?: MentorMode; focusNode?: StudyTopicNode }) => {
+      if (!activeProject || isStreaming) return;
       const targetThread = overrideThread ?? activeThread;
       if (!targetThread) return;
+
+      const effectiveMentorMode = options?.mentorModeOverride ?? mentorMode;
+      const effectiveTopic = options?.focusNode ?? activeTopic;
+      const activeMapForPrompt =
+        overrideThread?.roadmap && overrideThread.roadmap.length > 0
+          ? overrideThread.roadmap
+          : displayedRoadmap;
+
+      // Auto-mark learning node (+ all ancestors) Active while chatting, or mark current leaf topic Derived when user says "done"
+      if (effectiveTopic && effectiveTopic.status === 'pending') {
+        applyRoadmapStatusUpdate(effectiveTopic.id, 'in_progress');
+      }
+      if (
+        /^\s*(?:done|finished|completed|next(?:\s+topic)?|done with last one)\b/i.test(userText) &&
+        effectiveTopic &&
+        (!effectiveTopic.children || effectiveTopic.children.length === 0)
+      ) {
+        applyRoadmapStatusUpdate(effectiveTopic.id, 'derived');
+      }
+
+      const isSyntheticId = Boolean(
+        targetThread.conversationId && /^(?:oai-|gem-|gemini-)/i.test(targetThread.conversationId),
+      );
+      const validConvId = !isSyntheticId ? targetThread.conversationId : undefined;
+
+      // When resuming an existing chat whose previous conversationId came from another engine,
+      // give the active engine a concise recent recap so context continues cleanly.
+      let recapNote = '';
+      if (!validConvId && targetThread.messages.length > 0) {
+        const recent = targetThread.messages
+          .filter((m) => !m.error && m.content.trim())
+          .slice(-4)
+          .map((m) => `${m.role === 'user' ? 'Student' : 'Mentor'}: ${m.content.replace(/\s+/g, ' ').slice(0, 260)}`)
+          .join('\n');
+        if (recent) {
+          recapNote = `[Recent Context Recap after Engine Switch]\n${recent}\n[End Recap]\n`;
+        }
+      }
 
       const focusNote =
         focusedRefs.length > 0
@@ -970,7 +1198,7 @@ export const App: React.FC = () => {
           : '';
       const combinedUserText = `${focusNote}${userText}`;
 
-      const isFirstTurn = targetThread.messages.length === 0;
+      const isFirstTurn = targetThread.messages.length === 0 || !validConvId;
       const hasRoadmapAlready =
         (targetThread.roadmap && targetThread.roadmap.length > 0) || globalRoadmap.length > 0;
       const compiledPrompt = buildSocraticMentorPrompt({
@@ -978,16 +1206,17 @@ export const App: React.FC = () => {
         selectedPaths,
         pyqPaths,
         sourceIndex,
-        mentorMode,
+        mentorMode: effectiveMentorMode,
         studyMode,
         pyqMarks,
-        activeTopic,
+        activeTopic: effectiveTopic,
+        roadmap: activeMapForPrompt,
         threadTitle: targetThread.title,
         focusedRelPaths: focusedRefs.map((r) => r.relPath),
-        hasConversationId: Boolean(targetThread.conversationId),
+        hasConversationId: Boolean(validConvId),
         hasRoadmapAlready,
         tokenSaver,
-        userMessage: combinedUserText,
+        userMessage: `${recapNote}${combinedUserText}`,
         isFirstTurn,
       });
 
@@ -1056,13 +1285,13 @@ export const App: React.FC = () => {
         ]),
       );
 
-      const res = await window.studyAPI.agy.sendTurn({
+      const res = await getStudyAPI().agy.sendTurn({
         sessionId: getSessionId(activeProject.id, targetThread.id),
         prompt: compiledPrompt,
         projectRoot: activeProject.rootPath,
         extraDirs,
         model: selectedModel || undefined,
-        resumeConversationId: targetThread.conversationId,
+        resumeConversationId: validConvId,
       });
 
       if (!res.ok) {
@@ -1096,6 +1325,8 @@ export const App: React.FC = () => {
       studyMode,
       pyqMarks,
       activeTopic,
+      displayedRoadmap,
+      applyRoadmapStatusUpdate,
       linkedPaths,
       tree,
       selectedModel,
@@ -1105,8 +1336,8 @@ export const App: React.FC = () => {
   );
 
   const handleStopStreaming = async () => {
-    if (!activeProject || !activeThread || !window.studyAPI) return;
-    await window.studyAPI.agy.stopSession(getSessionId(activeProject.id, activeThread.id));
+    if (!activeProject || !activeThread) return;
+    await getStudyAPI().agy.stopSession(getSessionId(activeProject.id, activeThread.id));
     setIsStreaming(false);
     setThreads((prev) =>
       prev.map((t) => {
@@ -1122,7 +1353,7 @@ export const App: React.FC = () => {
   };
 
   const handleExportRevision = async () => {
-    if (!activeProject || !window.studyAPI) return;
+    if (!activeProject) return;
     logClick('export_revision', { threadCount: threads.length });
     const md = buildRevisionMarkdown(
       activeProject,
@@ -1132,7 +1363,7 @@ export const App: React.FC = () => {
       annotations,
     );
     const safeName = activeProject.name.replace(/[^a-z0-9_-]+/gi, '_');
-    await window.studyAPI.fs.saveMarkdownExport(`${safeName}_Revision_Sheet.md`, md);
+    await getStudyAPI().fs.saveMarkdownExport(`${safeName}_Revision_Sheet.md`, md);
   };
 
   const handleSaveToNotes = (title: string, content: string) => {
@@ -1151,14 +1382,14 @@ export const App: React.FC = () => {
   };
 
   const handleSaveOcrText = async (relPath: string, ocrText: string) => {
-    if (!activeProject || !sourceIndex || !window.studyAPI) return;
+    if (!activeProject || !sourceIndex) return;
     logClick('save_ocr', { relPath, chars: ocrText.length });
     const updatedIndex: SourceIndex = {
       ...sourceIndex,
       files: sourceIndex.files.map((f) => (f.relPath === relPath ? { ...f, ocrText } : f)),
     };
     setSourceIndex(updatedIndex);
-    await window.studyAPI.indexer.saveIndex(activeProject.id, updatedIndex);
+    await getStudyAPI().indexer.saveIndex(activeProject.id, updatedIndex);
   };
 
   const handleOpenFileInReader = (node: FileNode, diagram?: DiagramRef) => {
@@ -1287,21 +1518,80 @@ export const App: React.FC = () => {
     });
   };
 
+  const formatSubtreeList = (node: StudyTopicNode): string => {
+    if (!node.children || node.children.length === 0) return '';
+    const items = node.children.map((c) => c.title).join(', ');
+    return ` (covering roadmap sub-sections: ${items})`;
+  };
+
   const handleSelectTopic = (node: StudyTopicNode) => {
     logClick('select_topic', { topicId: node.id, title: node.title, level: node.level });
     setActiveTopic(node);
+    applyRoadmapStatusUpdate(node.id, 'in_progress');
+    const subNote = formatSubtreeList(node);
     const existingThread = threads.find((t) => t.topicId === node.id);
-    if (existingThread) {
+    if (existingThread && existingThread.id !== activeThread?.id) {
       handleSelectThread(existingThread.id);
       return;
     }
-    if (!isStreaming) {
-      const th = handleCreateThread(node.title.slice(0, 26), node.id, [node]);
-      handleSendMessage(
-        `Let's revise the ${node.level} "${node.title}". Break it down briefly and ask your first diagnostic/intuition question before revealing the standard answer.`,
-        th,
-      );
+    if (isStreaming) return;
+
+    const isInsideCurrentThreadMap =
+      Boolean(activeThread) &&
+      (activeThread?.topicId === node.id ||
+        Boolean(findTopicPathByIdOrTitle(displayedRoadmap, node.id)) ||
+        node.level !== 'unit');
+
+    const promptText =
+      mentorMode === 'strict-socratic'
+        ? `Let's revise the ${node.level} "${node.title}"${subNote} following our Roadmap. Emit [[ROADMAP_ACTIVE|${node.title}]], focus cleanly on this section, and ask one diagnostic intuition question before revealing the standard answer.`
+        : `Let's study the ${node.level} "${node.title}"${subNote} strictly following our Roadmap sequence. Emit [[ROADMAP_ACTIVE|${node.title}]], explain cleanly, and include the verified [[STANDARD_ANSWER]] for this section.`;
+
+    // Stay in the current study thread when clicking sub-sections or studying inside the active unit;
+    // only spin up a new thread when starting a distinct top-level Unit from Global or another Unit chat.
+    if (activeThread && (isInsideCurrentThreadMap || activeThread.messages.length === 0)) {
+      void handleSendMessage(promptText, activeThread, { focusNode: node });
+      return;
     }
+
+    const th = handleCreateThread(node.title.slice(0, 26), node.id, [node]);
+    void handleSendMessage(promptText, th, { focusNode: node });
+  };
+
+  const handleRequestStandardAnswer = (node: StudyTopicNode) => {
+    logClick('request_standard_answer', { topicId: node.id, title: node.title, level: node.level });
+    setActiveTopic(node);
+    applyRoadmapStatusUpdate(node.id, 'in_progress');
+    setMobileTab('chat');
+    if (isStreaming) return;
+
+    const subNote = formatSubtreeList(node);
+    const prompt = `Give me the complete verified exam-ready [[STANDARD_ANSWER]] strictly following our Roadmap for the ${node.level} "${node.title}"${subNote}. Emit [[ROADMAP_ACTIVE|${node.title}]], include key definitions, structured headings, formulas/numericals in clean display math, and relevant [[DIAGRAM|...]] tags.`;
+
+    const existingThread = threads.find((t) => t.topicId === node.id);
+    if (existingThread && existingThread.id !== activeThread?.id) {
+      handleSelectThread(existingThread.id);
+      void handleSendMessage(prompt, existingThread, {
+        mentorModeOverride: 'guided-auto-standard',
+        focusNode: node,
+      });
+      return;
+    }
+
+    // Keep Standard Answer requests inside the active study chat instead of spawning extra tabs
+    if (activeThread) {
+      void handleSendMessage(prompt, activeThread, {
+        mentorModeOverride: 'guided-auto-standard',
+        focusNode: node,
+      });
+      return;
+    }
+
+    const th = handleCreateThread(node.title.slice(0, 26), node.id, [node]);
+    void handleSendMessage(prompt, th, {
+      mentorModeOverride: 'guided-auto-standard',
+      focusNode: node,
+    });
   };
 
   const handleCycleStatus = async (topicId: string) => {
@@ -1333,8 +1623,8 @@ export const App: React.FC = () => {
           ),
         );
       }
-      if (activeProject && window.studyAPI) {
-        await window.studyAPI.projects.updateRoadmap(activeProject.id, updatedGlobal);
+      if (activeProject) {
+        await getStudyAPI().projects.updateRoadmap(activeProject.id, updatedGlobal);
       }
     } else if (activeThread) {
       const updatedThreadMap = cycleNodeStatusInTree(displayedRoadmap, topicId);
@@ -1357,8 +1647,8 @@ export const App: React.FC = () => {
           targetNode.status,
         );
         setGlobalRoadmap(syncedGlobal);
-        if (activeProject && window.studyAPI) {
-          await window.studyAPI.projects.updateRoadmap(activeProject.id, syncedGlobal);
+        if (activeProject) {
+          await getStudyAPI().projects.updateRoadmap(activeProject.id, syncedGlobal);
         }
       }
     }
@@ -1378,8 +1668,8 @@ export const App: React.FC = () => {
 
     if (effectiveScope === 'global') {
       setGlobalRoadmap(nextRoadmap);
-      if (activeProject && window.studyAPI) {
-        await window.studyAPI.projects.updateRoadmap(activeProject.id, nextRoadmap);
+      if (activeProject) {
+        await getStudyAPI().projects.updateRoadmap(activeProject.id, nextRoadmap);
       }
     } else if (activeThread) {
       setThreads((prev) =>
@@ -1429,13 +1719,13 @@ export const App: React.FC = () => {
   };
 
   const handleBackToProjects = async () => {
-    if (activeProject && window.studyAPI) {
+    if (activeProject) {
       logClick('close_project', { name: activeProject.name });
-      await window.studyAPI.projects.saveAppState({ lastActiveProjectId: null });
+      await getStudyAPI().projects.saveAppState({ lastActiveProjectId: null });
       for (const t of threads) {
-        await window.studyAPI.agy.stopSession(getSessionId(activeProject.id, t.id));
+        await getStudyAPI().agy.stopSession(getSessionId(activeProject.id, t.id));
       }
-      setProjects(await window.studyAPI.projects.list());
+      setProjects(await getStudyAPI().projects.list());
     }
     setHydratedProjectId(null);
     hydratedProjectIdRef.current = null;
@@ -1486,11 +1776,11 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="relative flex h-screen flex-row overflow-hidden bg-[#0a0b0e] bg-[radial-gradient(ellipse_at_top,rgba(30,63,216,0.10),transparent_58%)] text-stone-100">
+    <div className="relative flex h-[100dvh] flex-row overflow-hidden bg-[#0a0b0e] bg-[radial-gradient(ellipse_at_top,rgba(30,63,216,0.10),transparent_58%)] text-stone-100">
       <Particles quantity={120} staticity={42} ease={40} size={0.55} />
 
       {/* Desktop Left Sidebar spans full height (Taskplus-style) */}
-      {activeProject && showLeftSidebar && (
+      {!isMobileViewport && activeProject && showLeftSidebar && (
         <>
           <SourceTreeSidebar
             projectId={activeProject.id}
@@ -1535,39 +1825,40 @@ export const App: React.FC = () => {
             onMouseDown={(e) => startPanelResize('left', e)}
             onDoubleClick={() => setLeftSidebarWidth(308)}
             title="Drag to resize left panel width (double-click to reset)"
-            className={`group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
-              resizingPanel === 'left' ? 'bg-[#4f7cff]/40' : 'bg-transparent hover:bg-[#4f7cff]/25'
+            className={`group relative z-30 -mx-1 hidden w-2 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
+              resizingPanel === 'left' ? 'bg-[#4f7cff]/35' : 'bg-transparent hover:bg-[#4f7cff]/20'
             }`}
           >
-            <span className="h-8 w-[2px] rounded-full bg-white/10 transition-colors group-hover:bg-[#4f7cff]" />
+            <span className="h-8 w-[2px] rounded-full bg-[#4f7cff] opacity-0 transition-opacity group-hover:opacity-100" />
           </div>
         </>
       )}
 
       {/* Right Column: Top Frameless Breadcrumb Bar + Workspace / Launcher */}
       <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="titlebar-drag relative z-20 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.07] bg-[#121317]/95 pl-5 pr-[156px] backdrop-blur-xl">
-          <div className="titlebar-no-drag flex min-w-0 items-center gap-2.5">
-            {(!activeProject || !showLeftSidebar) && (
-              <div className="flex shrink-0 items-center gap-2.5 pr-1">
+        {/* Top Bar */}
+        <div className="titlebar-drag relative z-20 flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.07] bg-[#121317]/95 pl-2.5 pr-2 backdrop-blur-xl sm:gap-2.5 sm:pl-4 sm:pr-3">
+          <div className="titlebar-no-drag flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+            {((!activeProject && !showLeftSidebar) || (!activeProject) || (!isMobileViewport && !showLeftSidebar)) && (
+              <div className="flex shrink-0 items-center gap-2 pr-1">
                 <img src="./logo.png" alt="Korsa" className="h-6 w-6 shrink-0 rounded-md" />
-                <span className="hidden font-display text-[14px] font-semibold tracking-tight text-white sm:inline">
+                <span className="font-display text-[14px] font-semibold tracking-tight text-white">
                   Korsa
                 </span>
               </div>
             )}
 
             {activeProject && (
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={handleBackToProjects}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-transparent px-2.5 text-xs font-medium text-[#9ca3af] transition-all hover:border-white/[0.1] hover:bg-white/[0.05] hover:text-white active:scale-[0.97]"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-transparent px-2 text-xs font-medium text-[#9ca3af] transition-all hover:border-white/[0.1] hover:bg-white/[0.05] hover:text-white active:scale-[0.97] sm:px-2.5"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Projects</span>
                 </button>
-                <span className="text-xs text-stone-600">/</span>
+                <span className="hidden text-xs text-stone-600 sm:inline">/</span>
                 <div className="flex min-w-0 items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 py-1">
                   <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4 shrink-0" aria-hidden="true">
                     <path
@@ -1577,7 +1868,7 @@ export const App: React.FC = () => {
                     <rect x="3" y="8.2" width="18" height="11.3" rx="2.4" fill="#4f7cff" />
                   </svg>
                   <span
-                    className="max-w-[160px] truncate font-display text-[13px] font-semibold tracking-tight text-white sm:max-w-[260px]"
+                    className="max-w-[118px] truncate font-display text-[13px] font-semibold tracking-tight text-white sm:max-w-[260px]"
                     title={activeProject.name}
                   >
                     {activeProject.name}
@@ -1586,106 +1877,190 @@ export const App: React.FC = () => {
               </div>
             )}
 
+            {isElectronDesktop() && (
+              <button
+                type="button"
+                onClick={() => {
+                  logClick('open_data_dir');
+                  getStudyAPI().projects.openDataDir();
+                }}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
+                title="Open saved study data & click activity logs folder"
+              >
+                <Database className="h-3.5 w-3.5 text-[#6094ff]" />
+                <span className="hidden xl:inline">Saved Data</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
-                logClick('open_data_dir');
-                window.studyAPI?.projects.openDataDir();
+                setQrTargetProject(activeProject);
+                setShowConnectPhone(true);
               }}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
-              title="Open saved study data & click activity logs folder"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-[#4f7cff]/50 hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
+              title={isElectronDesktop() ? 'Connect Android Phone via QR' : 'Scan QR / Offline Sync'}
             >
-              <Database className="h-3.5 w-3.5 text-[#6094ff]" />
-              <span className="hidden xl:inline">Saved Data</span>
+              {isElectronDesktop() ? (
+                <QrCode className="h-3.5 w-3.5 text-[#6094ff]" />
+              ) : (
+                <Smartphone className="h-3.5 w-3.5 text-[#34d399]" />
+              )}
+              <span className="hidden md:inline">{isElectronDesktop() ? 'Phone QR' : 'Sync'}</span>
             </button>
-          </div>
 
-          {activeProject && (
-            <div className="titlebar-no-drag flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAiSettings(true)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
+              title="AI Engine & API Keys (agy CLI / Gemini API / Groq / Ollama)"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[#6094ff]" />
+              <span className="hidden xl:inline">AI Keys</span>
+            </button>
+
+            {isElectronDesktop() && (
               <button
                 type="button"
-                onClick={() => {
-                  logClick('open_search');
-                  setShowSearch(true);
-                }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
-                title="Global Search (Ctrl+K)"
+                onClick={() => setShowCliAccount(true)}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
+                title="View agy CLI account, switch account, or logout"
               >
-                <Search className="h-3.5 w-3.5 text-[#6094ff]" />
-                <span className="hidden md:inline">Search</span>
-                <span className="hidden rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-sans text-[10px] text-[#9ca3af] lg:inline">
-                  Ctrl+K
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    cliStatus?.signedIn
+                      ? 'bg-[#34d399] shadow-[0_0_8px_rgba(52,211,153,0.6)]'
+                      : 'bg-[#fbbf24]'
+                  }`}
+                />
+                <Terminal className="h-3.5 w-3.5 text-[#8b94a5]" />
+                <span className="hidden max-w-[125px] truncate lg:inline">
+                  {cliStatus?.accountLabel || (cliStatus?.signedIn ? 'agy CLI' : 'CLI Sign In')}
                 </span>
               </button>
+            )}
+          </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  logClick('open_flashcards');
-                  setShowFlashcards(true);
-                }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
-                title="Open Spaced-Repetition Flashcard Deck"
-              >
-                <Layers className="h-3.5 w-3.5 text-[#34d399]" />
-                <span className="hidden sm:inline">Cards</span>
-                {dueCardCount > 0 && (
-                  <span className="rounded-md bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[#34d399]">
-                    {dueCardCount}
+          <div className="titlebar-no-drag flex shrink-0 items-center gap-2">
+            {activeProject && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    logClick('open_search');
+                    setShowSearch(true);
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
+                  title="Global Search (Ctrl+K)"
+                >
+                  <Search className="h-3.5 w-3.5 text-[#6094ff]" />
+                  <span className="hidden md:inline">Search</span>
+                  <span className="hidden rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-sans text-[10px] text-[#9ca3af] lg:inline">
+                    Ctrl+K
                   </span>
-                )}
-              </button>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  logClick('open_notes');
-                  setShowNotes(true);
-                }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.12] bg-gradient-to-b from-white/[0.09] to-white/[0.03] px-2.5 text-xs font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all hover:border-white/[0.2] hover:brightness-110 active:scale-[0.97]"
-                title="Open Study Notebook (save answers from chat or write notes)"
-              >
-                <NotebookPen className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
-                <span>Notes</span>
-                {notes.length > 0 && (
-                  <span className="rounded-md bg-white/[0.09] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[#fde68a]">
-                    {notes.length}
-                  </span>
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    logClick('open_flashcards');
+                    setShowFlashcards(true);
+                  }}
+                  className="hidden h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97] md:inline-flex"
+                  title="Open Spaced-Repetition Flashcard Deck"
+                >
+                  <Layers className="h-3.5 w-3.5 text-[#34d399]" />
+                  <span>Cards</span>
+                  {dueCardCount > 0 && (
+                    <span className="rounded-md bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[#34d399]">
+                      {dueCardCount}
+                    </span>
+                  )}
+                </button>
 
-              <span className="mx-0.5 h-4 w-px bg-white/[0.08]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    logClick('open_notes');
+                    setShowNotes(true);
+                  }}
+                  className="hidden h-8 items-center gap-1.5 rounded-xl border border-white/[0.12] bg-gradient-to-b from-white/[0.09] to-white/[0.03] px-2.5 text-xs font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all hover:border-white/[0.2] hover:brightness-110 active:scale-[0.97] md:inline-flex"
+                  title="Open Study Notebook (save answers from chat or write notes)"
+                >
+                  <NotebookPen className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
+                  <span>Notes</span>
+                  {notes.length > 0 && (
+                    <span className="rounded-md bg-white/[0.09] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[#fde68a]">
+                      {notes.length}
+                    </span>
+                  )}
+                </button>
 
-              <button
-                type="button"
-                onClick={() =>
-                  setShowLeftSidebar((v) => {
-                    const next = !v;
-                    logClick('toggle_left_sidebar', { open: next });
-                    return next;
-                  })
-                }
-                className="flex h-8 w-8 items-center justify-center rounded-xl border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white"
-                title="Toggle Sources Sidebar"
-              >
-                {showLeftSidebar ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setShowRightRoadmap((v) => {
-                    const next = !v;
-                    logClick('toggle_right_roadmap', { open: next });
-                    return next;
-                  })
-                }
-                className="flex h-8 w-8 items-center justify-center rounded-xl border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white"
-                title="Toggle Topic Roadmap"
-              >
-                {showRightRoadmap ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
-              </button>
-            </div>
-          )}
+                <span className="mx-0.5 hidden h-4 w-px bg-white/[0.08] md:inline-block" />
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowLeftSidebar((v) => {
+                      const next = !v;
+                      logClick('toggle_left_sidebar', { open: next });
+                      return next;
+                    })
+                  }
+                  className="hidden h-8 w-8 items-center justify-center rounded-xl border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white md:flex"
+                  title="Toggle Sources Sidebar"
+                >
+                  {showLeftSidebar ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowRightRoadmap((v) => {
+                      const next = !v;
+                      logClick('toggle_right_roadmap', { open: next });
+                      return next;
+                    })
+                  }
+                  className="hidden h-8 w-8 items-center justify-center rounded-xl border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white md:flex"
+                  title="Toggle Topic Roadmap"
+                >
+                  {showRightRoadmap ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
+                </button>
+              </>
+            )}
+
+            {isElectronDesktop() && (
+              <>
+                <span className="mx-0.5 h-4 w-px bg-white/[0.08]" />
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => getStudyAPI().windowControls.minimize()}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white"
+                    title="Minimize"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => getStudyAPI().windowControls.maximize()}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[#9ca3af] transition hover:border-white/[0.1] hover:bg-white/[0.06] hover:text-white"
+                    title={isMaximized ? 'Restore Window' : 'Maximize / Fullscreen'}
+                  >
+                    {isMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => getStudyAPI().windowControls.close()}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[#9ca3af] transition hover:border-red-500/30 hover:bg-red-500/20 hover:text-red-300"
+                    title="Close Korsa"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         {/* Main Content */}
@@ -1696,19 +2071,98 @@ export const App: React.FC = () => {
             onCreateFromDirectory={handleCreateFromDirectory}
             onSelectProject={openProjectWorkspace}
             onDeleteProject={handleDeleteProject}
+            onOpenCourseQr={(proj) => {
+              setQrTargetProject(proj);
+              setShowConnectPhone(true);
+            }}
+            onOpenPhoneSync={() => {
+              setQrTargetProject(null);
+              setShowConnectPhone(true);
+            }}
           />
         ) : (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
-            {(showLeftSidebar || (showRightRoadmap && !pinnedSplit)) && (
-              <div
-                onClick={() => {
-                  setShowLeftSidebar(false);
-                  setShowRightRoadmap(false);
-                }}
-                className="animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-30 bg-black/60 backdrop-blur-[2px] md:hidden"
-              />
-            )}
-
+          {isMobileViewport && mobileTab === 'sources' ? (
+            <SourceTreeSidebar
+              projectId={activeProject.id}
+              tree={tree}
+              selectedPaths={selectedPaths}
+              excludedPaths={excludedPaths}
+              pyqPaths={pyqPaths}
+              virtualMoves={virtualMoves}
+              virtualOrder={virtualOrder}
+              sourceIndex={sourceIndex}
+              isIndexing={isIndexing}
+              threads={threads}
+              activeThreadId={activeThread?.id ?? ''}
+              isStreaming={isStreaming}
+              expandedFolders={expandedSourceFolders}
+              onChangeExpandedFolders={(next) => {
+                setExpandedSourceFolders(next);
+                logClick('toggle_source_folders', { count: next.length });
+              }}
+              onSelectThread={(tid) => {
+                handleSelectThread(tid);
+                setMobileTab('chat');
+              }}
+              onCreateThread={(title) => {
+                handleCreateThread(title);
+                setMobileTab('chat');
+              }}
+              onRenameThread={handleRenameThread}
+              onDeleteThread={handleDeleteThread}
+              onDeleteThreads={handleDeleteThreads}
+              onClearGlobalChat={handleClearGlobalChat}
+              onChangeSelectedPaths={handleChangeSelectedPaths}
+              onTogglePyqPath={handleTogglePyqPath}
+              onReindex={handleReindex}
+              onOpenFileInReader={handleOpenFileInReader}
+              onRenameNode={handleRenameNode}
+              onRemoveNode={handleRemoveNode}
+              onRestoreExcludedPath={handleRestoreExcludedPath}
+              onRestoreAllExcluded={handleRestoreAllExcluded}
+              onAddExternalPaths={handleAddExternalPaths}
+              onVirtualDrop={handleVirtualDrop}
+              onResetVirtualLayout={handleResetVirtualLayout}
+            />
+          ) : isMobileViewport && mobileTab === 'roadmap' ? (
+            <TopicRoadmapPanel
+              roadmap={displayedRoadmap}
+              activeTopicId={activeTopic?.id ?? null}
+              isGlobalThread={Boolean(activeThread?.isGlobal)}
+              roadmapScope={effectiveScope}
+              hasGlobalRoadmap={globalRoadmap.length > 0}
+              sourceIndex={sourceIndex}
+              selectedPaths={selectedPaths}
+              excludedPaths={excludedPaths}
+              expandedTopicIds={expandedTopicIds}
+              dismissedTitles={dismissedSuggestions}
+              onChangeExpandedTopicIds={(ids) => {
+                setExpandedTopicIds(ids);
+                logClick('toggle_roadmap_topics', { expandedCount: ids.length });
+              }}
+              onChangeDismissedTitles={(titles) => {
+                setDismissedSuggestions(titles);
+                logClick('dismiss_topic_suggestion', { count: titles.length });
+              }}
+              onChangeRoadmapScope={handleChangeRoadmapScope}
+              onSyncFromGlobal={handleSyncThreadFromGlobal}
+              onSelectTopic={(node) => {
+                handleSelectTopic(node);
+                setMobileTab('chat');
+              }}
+              onRequestStandardAnswer={handleRequestStandardAnswer}
+              onCycleStatus={handleCycleStatus}
+              onUpdateRoadmap={handleUpdateRoadmap}
+              onRequestBreakdown={() => {
+                setMobileTab('chat');
+                handleSendMessage(
+                  'Inspect my active selected sources and emit a structured [[ROADMAP]] breaking them down into Units -> Topics -> Sub-topics -> Sub-sub-topics, then ask which one I want to tackle first.',
+                );
+              }}
+            />
+          ) : (
           <MentorChatPane
             projectName={activeProject.name}
             threads={threads}
@@ -1739,6 +2193,7 @@ export const App: React.FC = () => {
               logClick('open_scratchpad');
               setShowScratchpad(true);
             }}
+            onOpenAiSettings={() => setShowAiSettings(true)}
             onOpenDiagramToken={handleOpenDiagramToken}
             onOpenSourceLink={handleOpenSourceLink}
             onSaveToNotes={handleSaveToNotes}
@@ -1747,8 +2202,9 @@ export const App: React.FC = () => {
               setFocusedRefs((prev) => prev.filter((r) => r.relPath !== relPath))
             }
           />
+          )}
 
-          {pinnedSplit && readerTarget && (
+          {!isMobileViewport && pinnedSplit && readerTarget && (
             <>
               <div
                 role="separator"
@@ -1756,11 +2212,11 @@ export const App: React.FC = () => {
                 onMouseDown={(e) => startPanelResize('split', e)}
                 onDoubleClick={() => setSplitReaderWidth(460)}
                 title="Drag to resize split reader width (double-click to reset)"
-                className={`group hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
-                  resizingPanel === 'split' ? 'bg-[#38bdf8]/40' : 'bg-transparent hover:bg-[#38bdf8]/25'
+                className={`group relative z-30 -mx-1 hidden w-2 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
+                  resizingPanel === 'split' ? 'bg-[#38bdf8]/35' : 'bg-transparent hover:bg-[#38bdf8]/20'
                 }`}
               >
-                <span className="h-8 w-[2px] rounded-full bg-white/10 transition-colors group-hover:bg-[#38bdf8]" />
+                <span className="h-8 w-[2px] rounded-full bg-[#38bdf8] opacity-0 transition-opacity group-hover:opacity-100" />
               </div>
               <ReaderOverlay
                 target={readerTarget}
@@ -1790,7 +2246,7 @@ export const App: React.FC = () => {
             </>
           )}
 
-          {showRightRoadmap && !pinnedSplit && (
+          {!isMobileViewport && showRightRoadmap && !pinnedSplit && (
             <>
               <div
                 role="separator"
@@ -1798,11 +2254,11 @@ export const App: React.FC = () => {
                 onMouseDown={(e) => startPanelResize('right', e)}
                 onDoubleClick={() => setRightRoadmapWidth(328)}
                 title="Drag to resize roadmap panel width (double-click to reset)"
-                className={`group hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
-                  resizingPanel === 'right' ? 'bg-[#38bdf8]/40' : 'bg-transparent hover:bg-[#38bdf8]/25'
+                className={`group relative z-30 -mx-1 hidden w-2 shrink-0 cursor-col-resize items-center justify-center transition-colors md:flex ${
+                  resizingPanel === 'right' ? 'bg-[#38bdf8]/35' : 'bg-transparent hover:bg-[#38bdf8]/20'
                 }`}
               >
-                <span className="h-8 w-[2px] rounded-full bg-white/10 transition-colors group-hover:bg-[#38bdf8]" />
+                <span className="h-8 w-[2px] rounded-full bg-[#38bdf8] opacity-0 transition-opacity group-hover:opacity-100" />
               </div>
               <TopicRoadmapPanel
                 width={rightRoadmapWidth}
@@ -1827,6 +2283,7 @@ export const App: React.FC = () => {
                 onChangeRoadmapScope={handleChangeRoadmapScope}
                 onSyncFromGlobal={handleSyncThreadFromGlobal}
                 onSelectTopic={handleSelectTopic}
+                onRequestStandardAnswer={handleRequestStandardAnswer}
                 onCycleStatus={handleCycleStatus}
                 onUpdateRoadmap={handleUpdateRoadmap}
                 onRequestBreakdown={() =>
@@ -1836,6 +2293,57 @@ export const App: React.FC = () => {
                 }
               />
             </>
+          )}
+          </div>
+          {isMobileViewport && (
+            <nav className="flex h-14 shrink-0 items-center justify-around border-t border-white/[0.08] bg-[#121317]/98 px-1 backdrop-blur-xl md:hidden">
+              <button
+                type="button"
+                onClick={() => setMobileTab('chat')}
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                  mobileTab === 'chat' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
+                }`}
+              >
+                <MessageSquare className="h-4 w-4" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileTab('sources')}
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                  mobileTab === 'sources' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
+                }`}
+              >
+                <Folder className="h-4 w-4" />
+                <span>Sources</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileTab('roadmap')}
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                  mobileTab === 'roadmap' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
+                }`}
+              >
+                <ListTree className="h-4 w-4" />
+                <span>Roadmap</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNotes(true)}
+                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium text-[#71717a] transition active:text-[#fbbf24]"
+              >
+                <NotebookPen className="h-4 w-4 text-[#fbbf24]" />
+                <span>Notes{notes.length > 0 ? ` (${notes.length})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowFlashcards(true)}
+                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium text-[#71717a] transition active:text-[#34d399]"
+              >
+                <Layers className="h-4 w-4 text-[#34d399]" />
+                <span>Cards{dueCardCount > 0 ? ` (${dueCardCount})` : ''}</span>
+              </button>
+            </nav>
           )}
           </div>
         )}
@@ -1919,6 +2427,82 @@ export const App: React.FC = () => {
           }}
         />
       )}
+
+      <ConnectPhoneModal
+        isOpen={showConnectPhone}
+        initialProject={qrTargetProject ?? activeProject}
+        allProjects={projects}
+        onClose={() => setShowConnectPhone(false)}
+        onSyncComplete={(syncedPid) => {
+          void (async () => {
+            const list = await getStudyAPI().projects.list();
+            setProjects(list);
+            const target = syncedPid ? list.find((p) => p.id === syncedPid) : list[0];
+            if (target && !activeProjectRef.current) {
+              await openProjectWorkspace(target);
+            } else if (target && activeProjectRef.current?.id === target.id) {
+              await openProjectWorkspace(target);
+            }
+          })();
+        }}
+      />
+
+      <AiEngineSettingsModal
+        isOpen={showAiSettings}
+        onClose={() => setShowAiSettings(false)}
+        onConfigSaved={(savedCfg) => {
+          getStudyAPI().agy.listModels(true).then(setModels).catch(() => {});
+          setSelectedModel('');
+          if (savedCfg.activeEngine === 'agy') {
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.conversationId && /^(?:oai-|gem-|gemini-)/i.test(t.conversationId)
+                  ? { ...t, conversationId: undefined }
+                  : t,
+              ),
+            );
+          }
+        }}
+      />
+
+      <CliAccountModal
+        isOpen={showCliAccount}
+        status={cliStatus}
+        onStatusUpdated={(next) => {
+          setCliStatus(next);
+          getStudyAPI().agy.listModels(true).then(setModels).catch(() => {});
+        }}
+        onClose={() => setShowCliAccount(false)}
+      />
+
+      <SelectionAskDoubtFloater
+        disabled={Boolean(doubtTarget)}
+        onAskDoubt={(target) => setDoubtTarget(target)}
+      />
+
+      <DoubtChatOverlay
+        target={doubtTarget}
+        projectId={activeProject?.id}
+        projectRoot={activeProject?.rootPath}
+        extraDirs={linkedPaths}
+        model={selectedModel || undefined}
+        onClose={() => setDoubtTarget(null)}
+        onSaveToNotes={(content, topicTitle) => {
+          handleSaveToNotes(topicTitle || 'Clarified Doubt', content);
+        }}
+        onOpenAiSettings={() => {
+          setDoubtTarget(null);
+          setShowAiSettings(true);
+        }}
+        onContinueInMainChat={
+          activeProject
+            ? (prompt) => {
+                setMobileTab('chat');
+                void handleSendMessage(prompt);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };

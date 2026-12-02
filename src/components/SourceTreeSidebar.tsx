@@ -22,6 +22,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type { ChatThread, DiagramRef, FileNode, SourceIndex } from '@/types/study';
+import { getStudyAPI } from '@/lib/studyApiClient';
 
 /** Modern filled cobalt-blue folder icon inspired by Taskplus sidebar design. */
 const SidebarFolderIcon: React.FC<{ open: boolean; className?: string }> = ({
@@ -599,9 +600,9 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
     e.stopPropagation();
     setIsExternalDragOver(false);
 
-    if (!window.studyAPI) return;
+    const api = getStudyAPI();
     const paths = files
-      .map((f) => window.studyAPI!.getDroppedFilePath(f))
+      .map((f) => api.getDroppedFilePath(f))
       .filter((p) => Boolean(p));
 
     if (paths.length > 0) {
@@ -624,7 +625,7 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
       }}
       onDrop={handleSidebarDrop}
       style={width ? ({ '--panel-w': `${width}px` } as React.CSSProperties) : undefined}
-      className="animate-slide-left relative z-20 flex h-full shrink-0 flex-col border-r border-white/[0.08] bg-[#121317]/95 backdrop-blur-xl max-md:fixed max-md:inset-y-[52px] max-md:left-0 max-md:z-40 max-md:w-[84vw] max-md:max-w-[330px] max-md:shadow-2xl md:w-[var(--panel-w,308px)]"
+      className="animate-slide-left relative z-20 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-r border-white/[0.08] bg-[#121317]/95 backdrop-blur-xl md:w-[var(--panel-w,308px)]"
     >
       {isExternalDragOver && (
         <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#4f7cff] bg-[#111216]/92 p-4 text-center backdrop-blur-sm">
@@ -638,8 +639,8 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
         </div>
       )}
 
-      {/* Brand Header Row (Taskplus-inspired) */}
-      <div className="titlebar-drag flex h-[52px] shrink-0 items-center justify-between border-b border-white/[0.07] px-4">
+      {/* Brand Header Row (Taskplus-inspired, desktop only so mobile stays uncluttered) */}
+      <div className="titlebar-drag hidden h-[52px] shrink-0 items-center justify-between border-b border-white/[0.07] px-4 md:flex">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-white/15 bg-[#1b1d24] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]">
             <img src="./logo.png" alt="Korsa" className="h-6 w-6 object-contain" />
@@ -792,7 +793,7 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
 
       {/* Content */}
       <div
-        className="flex-1 overflow-y-auto p-3"
+        className="min-h-0 flex-1 overflow-y-auto p-3"
         onDragOver={(e) => {
           if (tab === 'tree' && e.dataTransfer.types.includes('application/x-study-node')) {
             e.preventDefault();
@@ -990,7 +991,14 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
                   const isConfirmingDelete = confirmDeleteChatId === thread.id;
                   const lastMsg = thread.messages[thread.messages.length - 1];
                   const preview = lastMsg
-                    ? lastMsg.content.replace(/\s+/g, ' ').slice(0, 72)
+                    ? lastMsg.content
+                        .replace(/\[\[ROADMAP_(?:ACTIVE|DERIVED)\|[^\]]*\]\]/gi, '')
+                        .replace(/\[\[(?:STANDARD_ANSWER|\/STANDARD_ANSWER)\]\]/gi, '')
+                        .replace(/\[\[(?:ROADMAP|FLASHCARDS)\]\][\s\S]*?\[\[\/(?:ROADMAP|FLASHCARDS)\]\]/gi, '')
+                        .replace(/\[\[DIAGRAM\|[^|\]]+\|[^|\]]*\|[^|\]]*\|([^\]]*)\]\]/gi, '$1')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                        .slice(0, 72) || 'Active study reply'
                     : thread.isGlobal
                       ? 'Course-wide global mentor across all active sources'
                       : 'Empty study thread';

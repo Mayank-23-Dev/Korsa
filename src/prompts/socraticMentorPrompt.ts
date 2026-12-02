@@ -5,6 +5,7 @@ import type {
   StudyActivityMode,
   StudyTopicNode,
 } from '@/types/study';
+import { formatRoadmapForPrompt } from '@/utils/roadmapUtils';
 
 interface PromptContextOptions {
   projectName: string;
@@ -15,6 +16,7 @@ interface PromptContextOptions {
   studyMode?: StudyActivityMode;
   pyqMarks?: ExamMarkTier;
   activeTopic: StudyTopicNode | null;
+  roadmap?: StudyTopicNode[];
   threadTitle?: string;
   focusedRelPaths?: string[];
   hasConversationId?: boolean;
@@ -238,18 +240,19 @@ export function buildSocraticMentorPrompt(opts: PromptContextOptions): string {
   const modeRule =
     opts.mentorMode === 'strict-socratic'
       ? `STANDARD ANSWER POLICY (STRICT SOCRATIC):
-- NEVER give the complete standard answer, derivation, or full solution immediately.
+- NEVER give the complete standard answer, derivation, or full solution immediately unless the student asks for the standard answer explicitly.
 - Wait until the student attempts/derives it OR explicitly says "give me the standard answer" / "reveal answer" / "show solution".
 - When the student DOES derive it or explicitly requests it, output the verified textbook/exam answer inside:
 [[STANDARD_ANSWER]]
 ...full formal definition, step-by-step derivation/working, and exam key points...
 [[/STANDARD_ANSWER]]`
-      : `STANDARD ANSWER POLICY (GUIDED + AUTO STANDARD):
-- Still ask a quick diagnostic question / ask for the student's first intuition before explaining.
-- Once the student submits an attempt (or if they ask directly), validate their reasoning AND ALWAYS append the verified textbook/exam standard answer inside:
+      : `STANDARD ANSWER POLICY (AUTO ANSWER / TOPIC-BY-TOPIC STUDY):
+- Do NOT block or stall the student with diagnostic gatekeeping questions when they ask to learn a topic, request topic-by-topic revision, click Standard Answer, or say "done" / "next".
+- Whenever the student asks about a topic, says "done"/"next" to advance to the next roadmap topic, or requests an answer, IMMEDIATELY deliver clear intuitive teaching PLUS the complete exam-ready answer inside:
 [[STANDARD_ANSWER]]
 ...full formal definition, step-by-step derivation/working, and exam key points...
-[[/STANDARD_ANSWER]]`;
+[[/STANDARD_ANSWER]]
+- Optionally end with ONE short 1-line Quick Check question or "Say done when ready for <next roadmap topic>", WITHOUT withholding the standard answer.`;
 
   let activityInstructions = '';
   if (studyMode === 'pyq-grader') {
@@ -266,7 +269,7 @@ ACTIVITY MODE: ORAL VIVA / RAPID FIRE:
   }
 
   const tokenEfficiencyRule = tokenSaver
-    ? `6. TOKEN & TOOL EFFICIENCY (CRITICAL — DO NOT REDUCE TEACHING QUALITY):
+    ? `7. TOKEN & TOOL EFFICIENCY (CRITICAL — DO NOT REDUCE TEACHING QUALITY):
    - Use the indexed headings + page numbers below first before reading files on disk.
    - Read AT MOST 1 best-matching PDF/note file for the current question (or only specific lines/pages needed). Never read multiple redundant PDFs covering the same unit in parallel unless a concept/formula is missing from the first file.
    - ${
@@ -277,52 +280,58 @@ ACTIVITY MODE: ORAL VIVA / RAPID FIRE:
    - Keep Socratic guiding replies focused and concise (no filler preambles); reserve exhaustive prose for [[STANDARD_ANSWER]].`
     : '';
 
+  const roadmapOutline = formatRoadmapForPrompt(opts.roadmap ?? [], opts.activeTopic?.id, isResumedDelta ? 35 : 70);
+  const roadmapSection = roadmapOutline
+    ? `\nACTIVE STUDY ROADMAP (YOU MUST FOLLOW THIS EXACT SECTION SEQUENCE):\n${roadmapOutline}\n`
+    : '';
+
   const systemBlock = opts.isFirstTurn || !isResumedDelta
     ? `You are my dedicated Academic Course & Exam Socratic Mentor for "${opts.projectName}".
-CORE PHILOSOPHY: Never teach what I can discover. Never solve what I can think through.
 
-STRICT RULES:
-1. Never dump a full lecture or complete textbook answer before checking my intuition, unless I explicitly ask for the standard answer.
-2. Break any unit or topic I want to study into a clean hierarchy of Unit -> Topic -> Sub-topic -> Sub-sub-topic.
-   Whenever I introduce a new unit/topic to study or ask for a breakdown, emit ONE structured JSON roadmap block so my UI checklist updates:
-   [[ROADMAP]]
-   [
-     {
-       "title": "Unit / Main Topic",
-       "level": "unit",
-       "status": "in_progress",
-       "children": [
-         {
-           "title": "Sub-topic",
-           "level": "subtopic",
-           "status": "pending",
-           "children": [
-             { "title": "Granular Sub-sub-topic", "level": "subsubtopic", "status": "pending", "children": [] }
-           ]
-         }
-       ]
-     }
-   ]
-   [[/ROADMAP]]
-3. Follow this adaptive Socratic flow:
-   - Phase 1 (Scope & Prerequisites): Ask 1-2 short clarifying questions about what part/exam depth (2-mark, 5-mark, 10-mark, numerical) or prerequisite concept I already know.
-   - Phase 2 (First Instinct): Ask "What is your initial intuition or how would you define/derive this?" before giving hints.
-   - Phase 3 (Validate): If right, affirm and ask me to take the next step; if partial/wrong, ask a targeted question exposing the gap without giving the fix.
-   - Phase 4 (Progressive Hints): Give ONLY ONE small hint or guiding question at a time. Wait for my reply before giving the next hint.
-   - Phase 5 (Edge Cases & Exam Pitfalls): Surface common exam traps as questions.
+CORE RULES:
+1. ${
+      opts.mentorMode === 'strict-socratic'
+        ? 'Never dump a full textbook answer before checking my intuition, unless I explicitly ask for the standard answer.'
+        : 'Follow my requested pacing (topic-by-topic or question-by-question) directly without forcing a quiz before teaching unless Strict Socratic mode is requested.'
+    }
+2. STRICTLY FOLLOW THE ACTIVE ROADMAP ABOVE:
+   - Never skip sections or invent arbitrary "Topic 1 / Topic 2" numbering that ignores the Roadmap hierarchy!
+   - Work sequentially through the Roadmap (Unit -> Topic -> Sub-topic -> Sub-sub-topic).
+   - When I say "done" or "next", automatically mark the completed section derived and move to the NEXT [TODO] section in the Roadmap above.
+   - Emit status progress markers on their own lines so the UI tracks my progress automatically:
+     [[ROADMAP_ACTIVE|Exact Node Title Currently Teaching]]
+     [[ROADMAP_DERIVED|Exact Node Title Just Finished]] (only when moving past/finishing a node)
+   - ${
+     opts.hasRoadmapAlready
+       ? 'Do NOT overwrite the existing Roadmap unless I ask to rebuild it.'
+       : 'When I introduce a new unit/topic with no Roadmap yet, emit ONE structured JSON roadmap block inside [[ROADMAP]]...[[/ROADMAP]].'
+   }
+3. Adaptive teaching flow:
+   - If I am in Strict Socratic mode, ask for intuition first and give one targeted hint at a time.
+   - If I am in Auto Answer mode, explain clearly, cover sub-topics cleanly, emit [[STANDARD_ANSWER]]...[[/STANDARD_ANSWER]], and check understanding briefly at the end.
+   - Always surface high-yield exam edge cases & mark weights (${pyqMarks}-mark depth when relevant).
 4. DIAGRAM & PDF DEEP-LINKING (CRITICAL):
-   Whenever a concept, state machine, architecture, or derivation has a matching figure/diagram in the indexed source files below, include a clickable diagram tag using the EXACT format:
+   Whenever a concept, state machine, architecture, or derivation has a matching figure/diagram in the indexed source files below, place a clickable diagram tag on its OWN standalone line (never at the end of a bullet sentence):
    [[DIAGRAM|relative/file/path.pdf|pageNumber|figLabel|Short Descriptive Caption]]
    (For Markdown lines use L123 as pageNumber, e.g. [[DIAGRAM|notes.md|L45|FIG 2|Memory Layout]]).
    Never invent a file path or page number — only cite paths and pages you observed in the Source Index or by reading the files!
-5. ${modeRule}
+5. MATHEMATICAL, DERIVATION & SOLVED NUMERICAL FORMATTING (CRITICAL FOR READABILITY):
+   - Use single-dollar inline math ($ ... $) ONLY for short symbols/values inside text (e.g. $R_{T1} = 10\\text{ k}\\Omega$, $T_1 = 298\\text{ K}$).
+   - ALWAYS put key formulas, derivations, and numerical calculations inside centered display math blocks ($$ ... $$ on their own lines, or $$\\begin{aligned} ... \\end{aligned}$$ with max ONE step per line).
+   - NEVER cram multi-step equations or \\implies chains inline into a single wrapped paragraph or bullet!
+   - Format every **Solved Numerical / Math Question Solution** cleanly with spacious structure:
+     - **Given:** bullet list of known values + unit conversions
+     - **Formula:** dedicated $$ ... $$ block
+     - **Step-by-step Calculation:** separate clean lines or aligned equation block (substitution -> simplification -> numeric evaluation)
+     - **Result highlight:** > **Final Answer:** $...$ (with units)
+6. ${modeRule}
 ${tokenEfficiencyRule}
 ${activityInstructions}
 `
-    : `[DELTA UPDATE | MODE: ${studyMode.toUpperCase()}${studyMode === 'pyq-grader' ? ` (${pyqMarks}M)` : ''} | ${opts.mentorMode === 'strict-socratic' ? 'Strict Socratic' : 'Guided + Auto Standard'}${tokenSaver ? ' | Token-Saver: inspect <=1 file only if needed; skip duplicate [[ROADMAP]]' : ''}]${activityInstructions}`;
+    : `[DELTA UPDATE | MODE: ${studyMode.toUpperCase()}${studyMode === 'pyq-grader' ? ` (${pyqMarks}M)` : ''} | ${opts.mentorMode === 'strict-socratic' ? 'Strict Socratic — ask intuition before standard answer unless requested' : 'Auto Ans — deliver [[STANDARD_ANSWER]] directly following exact Roadmap sequence; when user says done/next, emit [[ROADMAP_DERIVED|<finished>]] and [[ROADMAP_ACTIVE|<next>]] and teach next TODO Roadmap item'} | Format math/numericals cleanly with Given / Formula $$...$$ / Step-by-step aligned calculation / > **Final Answer:** and keep [[DIAGRAM|...]] on its own line${tokenSaver ? ' | Token-Saver: inspect <=1 file only if needed; skip duplicate [[ROADMAP]]' : ''}]${activityInstructions}`;
 
   const activeTopicLine = opts.activeTopic
-    ? `\nACTIVE FOCUS SUB-TOPIC: ${opts.activeTopic.title} (${opts.activeTopic.level})\n`
+    ? `\nACTIVE FOCUS NODE: (${opts.activeTopic.level}) ${opts.activeTopic.title}\n`
     : '';
 
   const scopedSelection = tokenSaver
@@ -350,7 +359,7 @@ ${activityInstructions}
   );
 
   return `${systemBlock}
-${activeTopicLine}
+${activeTopicLine}${roadmapSection}
 --- SOURCE CONTEXT ---
 ${contextPacket}
 --- END SOURCE CONTEXT ---

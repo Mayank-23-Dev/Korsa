@@ -353,6 +353,126 @@ export class ProjectStore {
     }
   }
 
+  /**
+   * Non-destructively merge offline mobile changes (threads, messages, notes,
+   * flashcards, annotations, and roadmap status updates) into desktop storage.
+   */
+  mergeSessionDelta(
+    projectId: string,
+    incoming: {
+      threads?: ChatThread[];
+      flashcards?: FlashcardItem[];
+      annotations?: ReaderAnnotation[];
+      notes?: StudyNoteItem[];
+      roadmap?: StudyTopicNode[];
+    },
+  ): ProjectSessionState {
+    const existing = this.readSession(projectId);
+
+    // 1. Merge threads by ID; within each thread merge messages by ID ordered by timestamp
+    const threadMap = new Map<string, ChatThread>();
+    for (const t of existing.threads ?? []) {
+      threadMap.set(t.id, t);
+    }
+    for (const incT of incoming.threads ?? []) {
+      const curT = threadMap.get(incT.id);
+      if (!curT) {
+        threadMap.set(incT.id, {
+          ...incT,
+          messages: (incT.messages ?? []).map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+        });
+        continue;
+      }
+      const msgMap = new Map<string, ChatMessage>();
+      for (const m of curT.messages ?? []) msgMap.set(m.id, m);
+      for (const m of incT.messages ?? []) {
+        const cleanMsg = m.streaming ? { ...m, streaming: false } : m;
+        const prevM = msgMap.get(cleanMsg.id);
+        if (!prevM || cleanMsg.content.length >= prevM.content.length) {
+          msgMap.set(cleanMsg.id, cleanMsg);
+        }
+      }
+      const mergedMsgs = Array.from(msgMap.values()).sort(
+        (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+      );
+      const latestUpdate =
+        new Date(incT.updatedAt).getTime() > new Date(curT.updatedAt).getTime() ? incT : curT;
+      threadMap.set(incT.id, {
+        ...curT,
+        ...latestUpdate,
+        title: latestUpdate.title || curT.title,
+        messages: mergedMsgs,
+        updatedAt: latestUpdate.updatedAt || curT.updatedAt,
+      });
+    }
+
+    // 2. Merge Study Notes by ID using latest updatedAt
+    const noteMap = new Map<string, StudyNoteItem>();
+    for (const n of existing.notes ?? []) noteMap.set(n.id, n);
+    for (const incN of incoming.notes ?? []) {
+      const curN = noteMap.get(incN.id);
+      if (!curN || new Date(incN.updatedAt).getTime() >= new Date(curN.updatedAt).getTime()) {
+        noteMap.set(incN.id, incN);
+      }
+    }
+
+    // 3. Merge Flashcards by ID (prefer newer repetitions / creation)
+    const cardMap = new Map<string, FlashcardItem>();
+    for (const c of existing.flashcards ?? []) cardMap.set(c.id, c);
+    for (const incC of incoming.flashcards ?? []) {
+      const curC = cardMap.get(incC.id);
+      if (!curC || (incC.repetitions ?? 0) >= (curC.repetitions ?? 0)) {
+        cardMap.set(incC.id, incC);
+      }
+    }
+
+    // 4. Merge Bookmarks / Annotations by ID
+    const annMap = new Map<string, ReaderAnnotation>();
+    for (const a of existing.annotations ?? []) annMap.set(a.id, a);
+    for (const incA of incoming.annotations ?? []) {
+      if (!annMap.has(incA.id)) annMap.set(incA.id, incA);
+    }
+
+    const mergedSession: ProjectSessionState = {
+      ...existing,
+      threads: Array.from(threadMap.values()),
+      notes: Array.from(noteMap.values()).sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+      ),
+      flashcards: Array.from(cardMap.values()),
+      annotations: Array.from(annMap.values()),
+    };
+
+    this.saveSession(projectId, mergedSession);
+
+    if (incoming.roadmap && incoming.roadmap.length > 0) {
+      const proj = this.listProjects().find((p) => p.id === projectId);
+      if (proj) {
+        const mergeNodes = (base: StudyTopicNode[], ext: StudyTopicNode[]): StudyTopicNode[] => {
+          const rank: Record<string, number> = { pending: 0, in_progress: 1, derived: 2, mastered: 3 };
+          const map = new Map<string, StudyTopicNode>(base.map((n) => [n.id, n]));
+          for (const node of ext) {
+            const cur = map.get(node.id);
+            if (!cur) {
+              map.set(node.id, node);
+            } else {
+              const bestStatus = (rank[node.status] ?? 0) >= (rank[cur.status] ?? 0) ? node.status : cur.status;
+              map.set(node.id, {
+                ...cur,
+                status: bestStatus,
+                children: mergeNodes(cur.children, node.children),
+              });
+            }
+          }
+          return Array.from(map.values());
+        };
+        this.updateRoadmap(projectId, mergeNodes(proj.roadmap ?? [], incoming.roadmap));
+      }
+    }
+
+    return mergedSession;
+  }
+
   scanDirectoryTree(rootPath: string, linkedPaths: string[] = []): FileNode[] {
     const resolvedRoot = path.resolve(rootPath);
     if (!fs.existsSync(resolvedRoot)) return [];

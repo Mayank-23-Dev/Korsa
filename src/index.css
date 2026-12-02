@@ -42,13 +42,56 @@ body,
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  scroll-behavior: smooth;
 }
 
-.overflow-y-auto,
-.overflow-x-auto,
+.overflow-y-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.overflow-x-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
 .overflow-auto {
-  scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* Selectable transparent text overlay aligned 1:1 over PDF.js canvas */
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  user-select: text;
+  -webkit-user-select: text;
+  text-size-adjust: none;
+}
+
+.pdf-text-layer span,
+.pdf-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.pdf-text-layer ::selection {
+  background: rgba(79, 124, 255, 0.36);
+  color: transparent;
+}
+
+/* Interactive Read-Aloud word & sentence highlights */
+::highlight(korsa-read-sentence) {
+  background-color: rgba(56, 189, 248, 0.08);
+}
+
+::highlight(korsa-read-word) {
+  background-color: rgba(16, 185, 129, 0.38);
+  color: #ffffff;
 }
 
 /* Custom sleek dark scrollbars */
@@ -97,13 +140,29 @@ body,
   margin: 0.6em 0;
 }
 
+.study-prose strong {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.study-prose hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  margin: 1.15rem 0;
+}
+
 .study-prose ul,
 .study-prose ol {
-  margin: 0.5em 0;
-  padding-left: 1.35rem;
+  margin: 0.6em 0;
+  padding-left: 1.4rem;
 }
 
 .study-prose li {
+  margin: 0.42em 0;
+  line-height: 1.68;
+}
+
+.study-prose li > p {
   margin: 0.25em 0;
 }
 
@@ -134,12 +193,12 @@ body,
 }
 
 .study-prose blockquote {
-  border-left: 2px solid #38bdf8;
-  background: rgba(56, 189, 248, 0.06);
-  padding: 0.6rem 0.9rem;
-  margin: 0.75rem 0;
-  border-radius: 0 0.5rem 0.5rem 0;
-  color: #d4d4d8;
+  border-left: 3px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  padding: 0.65rem 0.95rem;
+  margin: 0.8rem 0;
+  border-radius: 0 0.65rem 0.65rem 0;
+  color: #e7e5e4;
 }
 
 .study-prose table {
@@ -163,10 +222,24 @@ body,
   border: 1px solid #27272a;
 }
 
+.study-prose .katex {
+  font-size: 1.04em;
+  color: #f8fafc;
+}
+
 .study-prose .katex-display {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 0.4rem 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.study-prose .katex-display > .katex {
+  font-size: 1.06em;
 }
 
 /* Electron frameless titlebar drag area */
@@ -176,6 +249,23 @@ body,
 
 .titlebar-no-drag {
   -webkit-app-region: no-drag;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (max-width: 767px) {
+  .study-prose table {
+    display: block;
+    overflow-x: auto;
+    max-width: 100%;
+  }
 }
 
 /* Smooth GPU-composited micro-animations */

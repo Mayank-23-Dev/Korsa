@@ -86,6 +86,10 @@ export function parseAgyNdjsonLine(sessionId: string, line: string): AgyStreamPa
   }
 }
 
+export function isSyntheticProviderConversationId(id?: string): boolean {
+  return Boolean(id && /^(?:oai-|gem-|gemini-)/i.test(id.trim()));
+}
+
 export class AgyManager {
   private sessions = new Map<string, ActiveSession>();
   private cachedModels: AgyModelInfo[] | null = null;
@@ -128,11 +132,16 @@ export class AgyManager {
       '--disable-slash-commands',
     ];
 
+    const validResumeId =
+      opts.resumeConversationId && !isSyntheticProviderConversationId(opts.resumeConversationId)
+        ? opts.resumeConversationId
+        : undefined;
+
     if (opts.model) {
       args.push('--model', opts.model);
     }
-    if (opts.resumeConversationId) {
-      args.push('--resume', opts.resumeConversationId);
+    if (validResumeId) {
+      args.push('--resume', validResumeId);
     }
 
     const proc = spawn('agy', args, {
@@ -144,7 +153,7 @@ export class AgyManager {
     const session: ActiveSession = {
       sessionId: opts.sessionId,
       proc,
-      conversationId: opts.resumeConversationId,
+      conversationId: validResumeId,
       projectRoot: opts.projectRoot,
       extraDirsKey: uniqueExtras.join('|'),
       model: opts.model,
@@ -216,6 +225,15 @@ export class AgyManager {
     let session = this.sessions.get(opts.sessionId);
     const nextExtrasKey = Array.from(new Set((opts.extraDirs ?? []).filter(Boolean))).slice(0, 10).join('|');
 
+    const requestedResumeId =
+      opts.resumeConversationId && !isSyntheticProviderConversationId(opts.resumeConversationId)
+        ? opts.resumeConversationId
+        : undefined;
+    const cachedResumeId =
+      session?.conversationId && !isSyntheticProviderConversationId(session.conversationId)
+        ? session.conversationId
+        : undefined;
+
     // Respawn if session wasn't started yet or if model/project/linked dirs changed
     if (
       !session ||
@@ -231,7 +249,7 @@ export class AgyManager {
           projectRoot: opts.projectRoot,
           extraDirs: opts.extraDirs,
           model: opts.model,
-          resumeConversationId: opts.resumeConversationId ?? session?.conversationId,
+          resumeConversationId: requestedResumeId ?? cachedResumeId,
         },
         onEvent,
       );

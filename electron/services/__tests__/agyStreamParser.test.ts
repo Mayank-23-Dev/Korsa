@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { parseAgyModelsOutput, parseAgyNdjsonLine } from '../agyManager';
+import {
+  isSyntheticProviderConversationId,
+  parseAgyModelsOutput,
+  parseAgyNdjsonLine,
+} from '../agyManager';
 
 describe('agyManager parsers', () => {
   it('parses tab-separated agy models output', () => {
@@ -47,5 +51,13 @@ describe('agyManager parsers', () => {
     );
     expect(resultEvt?.status).toBe('SUCCESS');
     expect(resultEvt?.response).toBe('Think about states.');
+  });
+
+  it('ignores synthetic OpenAI/Gemini conversation IDs when switching back to agy CLI', () => {
+    expect(isSyntheticProviderConversationId('oai-openai/gpt-oss-20b')).toBe(true);
+    expect(isSyntheticProviderConversationId('gemini-2.5-flash')).toBe(true);
+    expect(isSyntheticProviderConversationId('gem-flash')).toBe(true);
+    expect(isSyntheticProviderConversationId('07c4b3ef-fd93-4bfd-bf8b-7bd80ee8dce5')).toBe(false);
+    expect(isSyntheticProviderConversationId(undefined)).toBe(false);
   });
 });

@@ -14,6 +14,8 @@ export interface ParsedMentorContent {
   roadmap: StudyTopicNode[] | null;
   roadmapStatus: 'none' | 'streaming' | 'ready';
   flashcardsStatus: 'none' | 'streaming' | 'ready';
+  activeTopicTitles: string[];
+  derivedTopicTitles: string[];
 }
 
 function normalizeTopicNodes(raw: unknown[], depth = 0): StudyTopicNode[] {
@@ -77,28 +79,76 @@ export function decodeDiagramStudyUrl(href: string): ParsedDiagramToken | null {
   }
 }
 
+/**
+ * Normalizes LaTeX delimiters (`\[...\]` / `\(...\)`), promotes inline multi-step
+ * `\implies` chains into aligned display equations, and puts diagram chips on
+ * their own clean paragraph outside of table/code lines.
+ */
+export function normalizeStudyMarkdown(input: string): string {
+  const segments = input.split(/(```[\s\S]*?```)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      let out = seg
+        .replace(/\\\[\s*([\s\S]*?)\s*\\\]/g, (_m, inner: string) => `\n\n$$\n${inner.trim()}\n$$\n\n`)
+        .replace(/\\\(\s*([\s\S]*?)\s*\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
+
+      out = out
+        .split('\n')
+        .map((line) => {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('|')) return line;
+          // Promote dense inline step chains ($a \implies b \implies c$) into aligned display blocks
+          const updatedLine = line.replace(/(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)/g, (full, expr: string) => {
+            if (/\\(?:implies|Longrightarrow|Rightarrow|therefore)/.test(expr) && expr.length > 26) {
+              const steps = expr
+                .split(/\s*\\(?:implies|Longrightarrow|Rightarrow|therefore)\s*/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              if (steps.length >= 2) {
+                const body = steps
+                  .map((s, i) => (i === 0 ? s : `\\implies ${s}`))
+                  .join(' \\\\\n');
+                return `\n\n$$\n\\begin{aligned}\n${body}\n\\end{aligned}\n$$\n\n`;
+              }
+            }
+            return full;
+          });
+          return updatedLine;
+        })
+        .join('\n');
+
+      // Put inline `[View Diagram: ...](study-ref://...)` onto its own line when trailing prose
+      out = out.replace(/([^\s\n])\s*(\[View Diagram:[^\]]+\]\(study-ref:\/\/[^)]+\))/g, '$1\n\n$2\n\n');
+      return out.replace(/\n{3,}/g, '\n\n');
+    })
+    .join('');
+}
+
 function convertDiagramTokens(input: string): string {
-  return input
-    .replace(
-      /(?:`+)?\[\[DIAGRAM\|([^|\]]+)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\](?:`+)?/gi,
-      (_full, file: string, pageOrLine: string, figLabel: string, caption: string) => {
-        const cleanFile = file.trim();
-        const cleanLoc = pageOrLine.trim();
-        const isLine = cleanLoc.toUpperCase().startsWith('L');
-        const numVal = Number(cleanLoc.replace(/[^0-9]/g, ''));
-        const token: ParsedDiagramToken = {
-          file: cleanFile,
-          page: !isLine && numVal > 0 ? numVal : undefined,
-          line: isLine && numVal > 0 ? numVal : undefined,
-          figLabel: figLabel.trim() || 'Figure',
-          caption: caption.trim() || `${figLabel.trim()} (${cleanFile})`,
-        };
-        const url = encodeDiagramStudyUrl(token);
-        const label = `View Diagram: ${token.caption}${token.page ? ` (p. ${token.page})` : ''}`;
-        return `[${label}](${url})`;
-      },
-    )
-    .replace(/\[\[(?:DIAGRAM\|[^\]]*|ROADMAP[^\]]*|FLASHCARDS[^\]]*|STANDARD_ANSWER[^\]]*)?$/i, '');
+  return normalizeStudyMarkdown(
+    input
+      .replace(
+        /(?:`+)?\[\[DIAGRAM\|([^|\]]+)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\](?:`+)?/gi,
+        (_full, file: string, pageOrLine: string, figLabel: string, caption: string) => {
+          const cleanFile = file.trim();
+          const cleanLoc = pageOrLine.trim();
+          const isLine = cleanLoc.toUpperCase().startsWith('L');
+          const numVal = Number(cleanLoc.replace(/[^0-9]/g, ''));
+          const token: ParsedDiagramToken = {
+            file: cleanFile,
+            page: !isLine && numVal > 0 ? numVal : undefined,
+            line: isLine && numVal > 0 ? numVal : undefined,
+            figLabel: figLabel.trim() || 'Figure',
+            caption: caption.trim() || `${figLabel.trim()} (${cleanFile})`,
+          };
+          const url = encodeDiagramStudyUrl(token);
+          const label = `View Diagram: ${token.caption}${token.page ? ` (p. ${token.page})` : ''}`;
+          return `\n\n[${label}](${url})\n\n`;
+        },
+      )
+      .replace(/\[\[(?:DIAGRAM\|[^\]]*|ROADMAP[^\]]*|FLASHCARDS[^\]]*|STANDARD_ANSWER[^\]]*|ROADMAP_ACTIVE[^\]]*|ROADMAP_DERIVED[^\]]*)?$/i, ''),
+  );
 }
 
 export function parseMentorContent(rawContent: string): ParsedMentorContent {
@@ -107,6 +157,21 @@ export function parseMentorContent(rawContent: string): ParsedMentorContent {
   let roadmapStatus: 'none' | 'streaming' | 'ready' = 'none';
   let flashcardsStatus: 'none' | 'streaming' | 'ready' = 'none';
   const standardAnswers: string[] = [];
+  const activeTopicTitles: string[] = [];
+  const derivedTopicTitles: string[] = [];
+
+  // Extract & strip [[ROADMAP_ACTIVE|...]] and [[ROADMAP_DERIVED|...]] progress tags
+  working = working
+    .replace(/\[\[ROADMAP_ACTIVE\|([^\]]+)\]\]/gi, (_m, title: string) => {
+      const clean = title.trim();
+      if (clean && !activeTopicTitles.includes(clean)) activeTopicTitles.push(clean);
+      return '';
+    })
+    .replace(/\[\[ROADMAP_DERIVED\|([^\]]+)\]\]/gi, (_m, title: string) => {
+      const clean = title.trim();
+      if (clean && !derivedTopicTitles.includes(clean)) derivedTopicTitles.push(clean);
+      return '';
+    });
 
   // 1. Extract completed [[ROADMAP]] ... [[/ROADMAP]] (including optional outer code fences)
   const roadmapMatch = working.match(
@@ -182,5 +247,7 @@ export function parseMentorContent(rawContent: string): ParsedMentorContent {
     roadmap,
     roadmapStatus,
     flashcardsStatus,
+    activeTopicTitles,
+    derivedTopicTitles,
   };
 }

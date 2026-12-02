@@ -22,6 +22,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ReaderAnnotation, ReaderTarget, SourceIndex } from '@/types/study';
+import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
+import { normalizeStudyMarkdown } from '@/utils/citationParser';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -68,7 +70,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
 
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+  const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
   const mdContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Close modal on Escape & turn PDF pages with Left/Right arrows
@@ -92,8 +96,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
   }, [target, pinnedSplit, totalPages, onClose]);
 
   useEffect(() => {
-    if (!target || !window.studyAPI) return;
+    if (!target) return;
     let cancelled = false;
+    const api = getStudyAPI();
 
     const existingMeta = sourceIndex?.files.find((f) => f.relPath === target.relPath);
     setOcrResult(existingMeta?.ocrText ?? null);
@@ -117,7 +122,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
       try {
         const ext = target.ext.toLowerCase();
         if (ext === '.pdf') {
-          const bytes = await window.studyAPI!.fs.readBinaryFile(target.absPath);
+          const bytes = await api.fs.readBinaryFile(target.absPath);
           if (cancelled) return;
           const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
           if (cancelled) {
@@ -129,7 +134,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           const initialPage = Math.min(Math.max(1, target.page ?? 1), doc.numPages);
           setPageNum(initialPage);
         } else if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) {
-          const bytes = await window.studyAPI!.fs.readBinaryFile(target.absPath);
+          const bytes = await api.fs.readBinaryFile(target.absPath);
           if (cancelled) return;
           const mime =
             ext === '.svg'
@@ -143,7 +148,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           const url = URL.createObjectURL(blob);
           setImageUrl(url);
         } else if (['.md', '.txt', '.py', '.java', '.c', '.cpp', '.ts', '.tsx', '.js', '.json'].includes(ext)) {
-          const text = await window.studyAPI!.fs.readTextFile(target.absPath);
+          const text = await api.fs.readTextFile(target.absPath);
           if (cancelled) return;
           setTextContent(text);
         }
@@ -164,10 +169,11 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target?.absPath, target?.page]);
 
-  // Render PDF page
+  // Render PDF page + aligned selectable TextLayer
   useEffect(() => {
     const doc = pdfDocRef.current;
     const canvas = canvasRef.current;
+    const textLayerEl = textLayerRef.current;
     if (!target || target.ext.toLowerCase() !== '.pdf' || !doc || !canvas) return;
 
     let cancelled = false;
@@ -176,11 +182,43 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
         if (renderTaskRef.current) {
           renderTaskRef.current.cancel();
         }
+        if (textLayerTaskRef.current) {
+          try {
+            textLayerTaskRef.current.cancel();
+          } catch {
+            // ignore
+          }
+          textLayerTaskRef.current = null;
+        }
+
         const page = await doc.getPage(pageNum);
         if (cancelled) return;
 
+        const baseViewport = page.getViewport({ scale: 1 });
+        const modalMaxW = Math.min(window.innerWidth * 0.92, 1080) - 44;
+        const modalMaxH = Math.max(300, window.innerHeight - 175);
+        const splitContainerW = mdContainerRef.current?.clientWidth
+          ? Math.max(240, mdContainerRef.current.clientWidth - 40)
+          : modalMaxW;
+
+        let effectiveScale = scale;
+        if (pinnedSplit) {
+          if (scale <= 1.0 && baseViewport.width > splitContainerW) {
+            effectiveScale = (splitContainerW / baseViewport.width) * scale;
+          }
+        } else if (scale <= 1.0) {
+          const isLandscape = baseViewport.width > baseViewport.height;
+          if (isLandscape) {
+            const fitFactor = Math.min(1.45, modalMaxW / baseViewport.width, modalMaxH / baseViewport.height);
+            effectiveScale = fitFactor * scale;
+          } else {
+            const fitFactor = Math.min(1.18, modalMaxW / baseViewport.width);
+            effectiveScale = fitFactor * scale;
+          }
+        }
+
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const viewport = page.getViewport({ scale });
+        const viewport = page.getViewport({ scale: effectiveScale });
         canvas.width = Math.floor(viewport.width * dpr);
         canvas.height = Math.floor(viewport.height * dpr);
         canvas.style.width = `${Math.floor(viewport.width)}px`;
@@ -193,6 +231,21 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
         const task = page.render({ canvasContext: ctx, viewport });
         renderTaskRef.current = task;
         await task.promise;
+        if (cancelled) return;
+
+        if (textLayerEl) {
+          textLayerEl.innerHTML = '';
+          textLayerEl.style.width = `${Math.floor(viewport.width)}px`;
+          textLayerEl.style.height = `${Math.floor(viewport.height)}px`;
+          textLayerEl.style.setProperty('--scale-factor', String(viewport.scale));
+          const textLayer = new pdfjsLib.TextLayer({
+            textContentSource: page.streamTextContent(),
+            container: textLayerEl,
+            viewport,
+          });
+          textLayerTaskRef.current = textLayer;
+          await textLayer.render();
+        }
       } catch {
         // Ignore cancelled renders
       }
@@ -251,10 +304,10 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
   };
 
   const handleRunOcr = async () => {
-    if (!window.studyAPI || isRunningOcr) return;
+    if (isRunningOcr) return;
     setIsRunningOcr(true);
     try {
-      const text = await window.studyAPI.fs.ocrImage(target.absPath);
+      const text = await getStudyAPI().fs.ocrImage(target.absPath);
       const cleaned = text || '(No readable text detected by Windows OCR)';
       setOcrResult(cleaned);
       if (text) onSaveOcrText(target.relPath, text);
@@ -275,7 +328,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
       className={`titlebar-no-drag flex flex-col overflow-hidden border-white/[0.1] bg-[#121317]/98 backdrop-blur-2xl ${
         pinnedSplit
           ? 'h-full w-full min-w-[300px] max-w-[780px] shrink-0 border-l md:w-[var(--split-w,460px)]'
-          : 'animate-scale-in h-full w-full max-w-6xl rounded-2xl border shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]'
+          : isPdf || isImage
+            ? 'animate-scale-in h-auto max-h-[calc(100vh-84px)] w-auto min-w-[min(92vw,540px)] max-w-[min(94vw,1120px)] rounded-2xl border shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]'
+            : 'animate-scale-in h-full w-full max-w-5xl rounded-2xl border shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]'
       }`}
       onClick={(e) => e.stopPropagation()}
     >
@@ -396,7 +451,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           <button
             type="button"
             onClick={onTogglePinnedSplit}
-            className={`flex h-8 w-8 items-center justify-center rounded-xl border transition ${
+            className={`hidden h-8 w-8 items-center justify-center rounded-xl border transition md:flex ${
               pinnedSplit
                 ? 'border-white/[0.14] bg-gradient-to-b from-white/[0.09] to-white/[0.03] text-[#7aa8ff] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
                 : 'border-white/[0.09] bg-white/[0.04] text-[#9ca3af] hover:border-white/[0.18] hover:text-white'
@@ -406,14 +461,16 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
             {pinnedSplit ? <Maximize2 className="h-3.5 w-3.5" /> : <Columns2 className="h-3.5 w-3.5" />}
           </button>
 
-          <button
-            type="button"
-            onClick={() => window.studyAPI?.fs.openExternalPath(target.absPath)}
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-[#9ca3af] transition hover:border-white/[0.18] hover:text-white"
-            title="Open in system default application"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-          </button>
+          {isElectronDesktop() && (
+            <button
+              type="button"
+              onClick={() => getStudyAPI().fs.openExternalPath(target.absPath)}
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-[#9ca3af] transition hover:border-white/[0.18] hover:text-white"
+              title="Open in system default application"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -481,7 +538,11 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
       )}
 
       {/* Body */}
-      <div ref={mdContainerRef} className="flex-1 overflow-auto bg-[#0e1015] p-4 md:p-6">
+      <div
+        ref={mdContainerRef}
+        data-doubt-source={`${target.name}${isPdf ? ` • p.${pageNum}` : ''}`}
+        className="min-h-0 flex-1 overflow-auto bg-[#0e1015] p-4 md:p-6"
+      >
         {isLoading && (
           <div className="flex h-full items-center justify-center font-sans text-xs font-medium text-[#7aa8ff]">
             Loading {target.name}...
@@ -502,8 +563,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
                 <span>Focused on {target.caption}</span>
               </div>
             )}
-            <div className="relative inline-block overflow-hidden rounded-xl border border-white/[0.1] bg-white shadow-2xl">
+            <div className="relative inline-block max-w-full overflow-x-auto rounded-xl border border-white/[0.1] bg-white shadow-2xl">
               <canvas ref={canvasRef} className="block" />
+              <div ref={textLayerRef} className="pdf-text-layer" />
               {showFocusBox && target.bbox && (
                 <div
                   className="pointer-events-none absolute rounded-md border-2 border-[#4f7cff] bg-[#4f7cff]/10 shadow-[0_0_20px_rgba(79,124,255,0.38)]"
@@ -555,7 +617,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
         {!isLoading && !loadError && isMarkdown && (
           <div className="study-prose mx-auto max-w-4xl rounded-2xl border border-white/[0.08] bg-[#121317] p-6 md:p-8">
             <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-              {textContent}
+              {normalizeStudyMarkdown(textContent)}
             </ReactMarkdown>
           </div>
         )}
@@ -574,7 +636,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
               </h4>
               <button
                 type="button"
-                onClick={() => window.studyAPI?.fs.openExternalPath(target.absPath)}
+                onClick={() => getStudyAPI().fs.openExternalPath(target.absPath)}
                 className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-3.5 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] hover:brightness-110"
               >
                 <ExternalLink className="h-3.5 w-3.5" />

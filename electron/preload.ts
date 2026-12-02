@@ -2,11 +2,18 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   AgyModelInfo,
   AgyStreamPayload,
+  AiProviderConfig,
+  CliAccountStatus,
+  CompanionPairInfo,
   FileNode,
+  PairedDeviceInfo,
   SourceIndex,
   SpeechEventPayload,
   StudyProject,
   StudyTopicNode,
+  TtsEngagingScriptResult,
+  TtsSpeakResult,
+  TtsVoiceInfo,
 } from '../src/types/study';
 import type { AppGlobalState, ProjectSessionState } from './services/projectStore';
 
@@ -123,10 +130,54 @@ const studyAPI = {
       };
     },
   },
+  tts: {
+    listVoices: (): Promise<TtsVoiceInfo[]> => ipcRenderer.invoke('tts:listVoices'),
+    speak: (opts: {
+      text: string;
+      voice?: string;
+      isHeading?: boolean;
+      styleMode?: 'exact' | 'engaging';
+    }): Promise<TtsSpeakResult> => ipcRenderer.invoke('tts:speak', opts),
+    makeEngagingScript: (opts: { content: string }): Promise<TtsEngagingScriptResult> =>
+      ipcRenderer.invoke('tts:makeEngagingScript', opts),
+  },
   windowControls: {
     minimize: (): Promise<void> => ipcRenderer.invoke('win:minimize'),
     maximize: (): Promise<void> => ipcRenderer.invoke('win:maximize'),
     close: (): Promise<void> => ipcRenderer.invoke('win:close'),
+    isMaximized: (): Promise<boolean> => ipcRenderer.invoke('win:isMaximized'),
+    onMaximizedChange: (callback: (maximized: boolean) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, maximized: boolean) => callback(maximized);
+      ipcRenderer.on('win:maximizedChanged', listener);
+      return () => {
+        ipcRenderer.removeListener('win:maximizedChanged', listener);
+      };
+    },
+  },
+  cliAccount: {
+    getStatus: (forceRefresh = false): Promise<CliAccountStatus> =>
+      ipcRenderer.invoke('cliAccount:getStatus', forceRefresh),
+    openLogin: (): Promise<{ ok: boolean; message?: string }> =>
+      ipcRenderer.invoke('cliAccount:openLogin'),
+    logout: (): Promise<CliAccountStatus> => ipcRenderer.invoke('cliAccount:logout'),
+    setLabel: (label: string): Promise<CliAccountStatus> =>
+      ipcRenderer.invoke('cliAccount:setLabel', label),
+  },
+  aiSettings: {
+    get: (): Promise<AiProviderConfig> => ipcRenderer.invoke('aiSettings:get'),
+    save: (patch: Partial<AiProviderConfig>): Promise<AiProviderConfig> =>
+      ipcRenderer.invoke('aiSettings:save', patch),
+    test: (cfg: AiProviderConfig): Promise<{ ok: boolean; message: string; models?: string[] }> =>
+      ipcRenderer.invoke('aiSettings:test', cfg),
+  },
+  companion: {
+    getPairInfo: (projectId?: string, projectName?: string): Promise<CompanionPairInfo> =>
+      ipcRenderer.invoke('companion:getPairInfo', projectId, projectName),
+    setEnabled: (enabled: boolean): Promise<{ enabled: boolean; port: number }> =>
+      ipcRenderer.invoke('companion:setEnabled', enabled),
+    revokeDevice: (deviceId: string): Promise<PairedDeviceInfo[]> =>
+      ipcRenderer.invoke('companion:revokeDevice', deviceId),
+    revokeAll: (): Promise<PairedDeviceInfo[]> => ipcRenderer.invoke('companion:revokeAll'),
   },
 };
 

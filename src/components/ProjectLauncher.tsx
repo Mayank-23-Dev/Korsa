@@ -11,12 +11,15 @@ import {
   Layers,
   Mic,
   NotebookPen,
+  QrCode,
   Search,
+  Smartphone,
 } from 'lucide-react';
 import type { StudyProject } from '@/types/study';
 import { Badge } from '@/components/ui/badge';
 import { GlowCard } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
 
 interface ProjectLauncherProps {
   projects: StudyProject[];
@@ -24,6 +27,8 @@ interface ProjectLauncherProps {
   onCreateFromDirectory: (dirPath: string) => Promise<void>;
   onSelectProject: (project: StudyProject) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
+  onOpenCourseQr?: (project: StudyProject) => void;
+  onOpenPhoneSync?: () => void;
 }
 
 export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
@@ -32,18 +37,21 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
   onCreateFromDirectory,
   onSelectProject,
   onDeleteProject,
+  onOpenCourseQr,
+  onOpenPhoneSync,
 }) => {
+  const isDesktop = isElectronDesktop();
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState('');
 
   const handleBrowse = async () => {
     setError(null);
-    if (!window.studyAPI) {
-      setError('Electron bridge unavailable. Please run inside the Electron desktop app.');
+    if (!isDesktop) {
+      onOpenPhoneSync?.();
       return;
     }
-    const picked = await window.studyAPI.dialog.pickDirectory();
+    const picked = await getStudyAPI().dialog.pickDirectory();
     if (picked) {
       try {
         await onCreateFromDirectory(picked);
@@ -59,14 +67,14 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
     setIsDragging(false);
     setError(null);
 
-    if (!window.studyAPI) {
-      setError('Directory drag-and-drop requires the Electron desktop app.');
+    if (!isDesktop) {
+      onOpenPhoneSync?.();
       return;
     }
 
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    const droppedPath = window.studyAPI.getDroppedFilePath(file);
+    const droppedPath = getStudyAPI().getDroppedFilePath(file);
     if (!droppedPath) {
       setError('Could not resolve the dropped directory path. Please use Browse Folder.');
       return;
@@ -86,10 +94,10 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
   });
 
   return (
-    <div className="relative z-10 flex-1 overflow-y-auto bg-transparent px-4 py-7 sm:px-8 md:px-12 md:py-10">
-      <div className="mx-auto max-w-6xl space-y-7">
+    <div className="relative z-10 min-h-0 flex-1 overflow-y-auto bg-transparent px-4 py-5 sm:px-8 md:px-12 md:py-10">
+      <div className="mx-auto max-w-6xl space-y-5 sm:space-y-7">
         {/* Korsa Hero Banner */}
-        <section className="animate-scale-in relative isolate overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317]/95 px-6 py-8 shadow-[0_24px_64px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.06)] sm:px-10 sm:py-10">
+        <section className="animate-scale-in relative isolate overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317]/95 px-5 py-6 shadow-[0_24px_64px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.06)] sm:px-10 sm:py-10">
           {/* Subtle Grid Overlay */}
           <div
             aria-hidden="true"
@@ -130,7 +138,7 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
               </Badge>
             </div>
 
-            <h1 className="font-display text-3xl font-bold tracking-tight text-white sm:text-4xl">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
               Study by{' '}
               <span className="bg-gradient-to-r from-[#a5c0ff] via-[#7aa8ff] to-[#4f7cff] bg-clip-text text-transparent">
                 deriving
@@ -138,10 +146,13 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
               , not just reading.
             </h1>
 
-            <p className="text-sm leading-relaxed text-[#9ca3af] sm:text-base">
+            <p className="hidden text-sm leading-relaxed text-[#9ca3af] sm:block sm:text-base">
               Drop any semester or course directory to keep its exact folder hierarchy, PDFs, slides, and
-              handwritten notes. Break units into sub-sub-topics, capture live Whisper voice notes, and inspect
+              handwritten notes. Break units into sub-sub-topics, dictate with /voice (F5/F6), and inspect
               diagrams inline at crisp 100% scale.
+            </p>
+            <p className="text-xs leading-relaxed text-[#9ca3af] sm:hidden">
+              Scan a Course QR from Korsa desktop to download all PDFs, notes, flashcards &amp; roadmaps onto your phone for offline study.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -151,9 +162,25 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
                 disabled={isLoading}
                 className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-4 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_16px_rgba(50,88,216,0.38)] transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
               >
-                <FolderPlus className="h-4 w-4" />
-                <span>{isLoading ? 'Scanning & Indexing...' : 'Browse Course Folder'}</span>
+                {isDesktop ? <FolderPlus className="h-4 w-4" /> : <QrCode className="h-4 w-4" />}
+                <span>
+                  {isDesktop
+                    ? isLoading
+                      ? 'Scanning & Indexing...'
+                      : 'Browse Course Folder'
+                    : 'Scan Course QR from Laptop'}
+                </span>
               </button>
+              {isDesktop && onOpenPhoneSync && (
+                <button
+                  type="button"
+                  onClick={onOpenPhoneSync}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3.5 text-xs font-medium text-white transition hover:border-white/[0.2] hover:bg-white/[0.09]"
+                >
+                  <Smartphone className="h-4 w-4 text-[#6094ff]" />
+                  <span>Sync to Phone</span>
+                </button>
+              )}
               <div className="flex flex-wrap items-center gap-2 text-xs text-[#9ca3af]">
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5">
                   <Layers className="h-3.5 w-3.5 text-[#6094ff]" />
@@ -161,7 +188,7 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5">
                   <Mic className="h-3.5 w-3.5 text-[#34d399]" />
-                  <span>Offline Whisper Voice</span>
+                  <span>/voice Dictate &amp; Live</span>
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5">
                   <NotebookPen className="h-3.5 w-3.5 text-[#fbbf24]" />
@@ -172,36 +199,38 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
           </div>
         </section>
 
-        {/* Drag & Drop Directory Zone */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={handleDrop}
-          className={`group relative flex flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-7 text-center transition-all duration-200 ${
-            isDragging
-              ? 'border-[#4f7cff] bg-[#4f7cff]/10 shadow-[0_0_28px_rgba(79,124,255,0.16)]'
-              : 'border-white/[0.1] bg-[#121317]/80 hover:border-white/[0.2] hover:bg-[#14161b]'
-          }`}
-        >
-          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-[#6094ff] transition-transform duration-200 group-hover:scale-105">
-            <UploadCloud className="h-5 w-5" />
-          </div>
-          <h2 className="font-display text-sm font-semibold text-white sm:text-base">
-            Drag &amp; drop a course or semester folder anywhere here
-          </h2>
-          <p className="mt-1 max-w-md text-xs text-[#71717a]">
-            Preserves nested directories locally without moving or modifying any source files on disk.
-          </p>
-
-          {error && (
-            <div className="mt-3 rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-              {error}
+        {/* Drag & Drop Directory Zone (Desktop only) */}
+        {isDesktop && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={handleDrop}
+            className={`group relative flex flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-7 text-center transition-all duration-200 ${
+              isDragging
+                ? 'border-[#4f7cff] bg-[#4f7cff]/10 shadow-[0_0_28px_rgba(79,124,255,0.16)]'
+                : 'border-white/[0.1] bg-[#121317]/80 hover:border-white/[0.2] hover:bg-[#14161b]'
+            }`}
+          >
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-[#6094ff] transition-transform duration-200 group-hover:scale-105">
+              <UploadCloud className="h-5 w-5" />
             </div>
-          )}
-        </div>
+            <h2 className="font-display text-sm font-semibold text-white sm:text-base">
+              Drag &amp; drop a course or semester folder anywhere here
+            </h2>
+            <p className="mt-1 max-w-md text-xs text-[#71717a]">
+              Preserves nested directories locally without moving or modifying any source files on disk.
+            </p>
+
+            {error && (
+              <div className="mt-3 rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {error}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Course Workspaces */}
         <div className="space-y-4">
@@ -258,17 +287,37 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
                             <rect x="3" y="8.2" width="18" height="11.3" rx="2.4" fill="#4f7cff" />
                           </svg>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteProject(proj.id);
-                          }}
-                          className="rounded-lg p-1.5 text-[#71717a] opacity-65 transition hover:bg-red-500/15 hover:text-red-400 hover:opacity-100"
-                          title="Remove workspace (keeps original files intact)"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1">
+                          {onOpenCourseQr && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenCourseQr(proj);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 text-[11px] font-medium text-[#7aa8ff] transition hover:border-[#4f7cff]/50 hover:bg-[#4f7cff]/15 hover:text-white"
+                              title={
+                                isDesktop
+                                  ? `Show QR code to sync "${proj.name}" to Android`
+                                  : `Re-sync or view offline status for "${proj.name}"`
+                              }
+                            >
+                              <QrCode className="h-3 w-3" />
+                              <span>QR</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteProject(proj.id);
+                            }}
+                            className="rounded-lg p-1.5 text-[#71717a] opacity-65 transition hover:bg-red-500/15 hover:text-red-400 hover:opacity-100"
+                            title="Remove workspace (keeps original files intact)"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       <h4 className="mt-4 font-display text-[15px] font-semibold tracking-tight text-white transition-colors group-hover:text-[#93b7ff]">

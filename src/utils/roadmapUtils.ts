@@ -41,12 +41,108 @@ function makeTopicId(title: string): string {
   return `topic-${slug || 'item'}-${rand}`;
 }
 
+export function findTopicPathByIdOrTitle(
+  nodes: StudyTopicNode[],
+  idOrTitle: string,
+  ancestors: string[] = [],
+): { node: StudyTopicNode; ancestorIds: string[] } | null {
+  const targetKey = normalizeTitleKey(idOrTitle);
+  // First pass: exact ID match anywhere in tree
+  const findById = (
+    list: StudyTopicNode[],
+    trail: string[],
+  ): { node: StudyTopicNode; ancestorIds: string[] } | null => {
+    for (const n of list) {
+      if (n.id === idOrTitle) return { node: n, ancestorIds: trail };
+      const hit = findById(n.children, [...trail, n.id]);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const exact = findById(nodes, ancestors);
+  if (exact) return exact;
+
+  if (!targetKey) return null;
+  // Second pass: deepest / exact title match first, then substring match
+  let best: { node: StudyTopicNode; ancestorIds: string[]; score: number } | null = null;
+  const walk = (list: StudyTopicNode[], trail: string[]) => {
+    for (const n of list) {
+      const nKey = normalizeTitleKey(n.title);
+      if (nKey) {
+        let score = 0;
+        if (nKey === targetKey) score = 100 + trail.length;
+        else if (targetKey.length >= 5 && nKey.length >= 5 && (nKey.includes(targetKey) || targetKey.includes(nKey))) {
+          score = 50 + trail.length;
+        }
+        if (score > (best?.score ?? 0)) {
+          best = { node: n, ancestorIds: trail, score };
+        }
+      }
+      walk(n.children, [...trail, n.id]);
+    }
+  };
+  walk(nodes, ancestors);
+  return best ? { node: (best as { node: StudyTopicNode }).node, ancestorIds: (best as { ancestorIds: string[] }).ancestorIds } : null;
+}
+
+function applyStatusCascadeDown(node: StudyTopicNode, status: TopicStatus): StudyTopicNode {
+  return {
+    ...node,
+    status,
+    children: node.children.map((c) => applyStatusCascadeDown(c, status)),
+  };
+}
+
+/**
+ * Sets a node's status respecting hierarchy rules:
+ * - Marking any child `in_progress` (active) automatically marks every ancestor above it `in_progress`.
+ * - Marking any parent (`unit`, `topic`, `subtopic`) `derived`, `mastered`, or `pending`
+ *   cascades that status down to all descendants inside it.
+ */
+export function setNodeStatusWithHierarchy(
+  nodes: StudyTopicNode[],
+  idOrTitle: string,
+  nextStatus: TopicStatus,
+): StudyTopicNode[] {
+  const hit = findTopicPathByIdOrTitle(nodes, idOrTitle);
+  if (!hit) return nodes;
+
+  const targetId = hit.node.id;
+  const ancestorSet = new Set(hit.ancestorIds);
+
+  const transform = (list: StudyTopicNode[]): StudyTopicNode[] =>
+    list.map((n) => {
+      if (n.id === targetId) {
+        if (nextStatus === 'in_progress') {
+          return {
+            ...n,
+            status: 'in_progress',
+          };
+        }
+        return applyStatusCascadeDown(n, nextStatus);
+      }
+      const nextChildren = transform(n.children);
+      if (nextStatus === 'in_progress' && ancestorSet.has(n.id)) {
+        return {
+          ...n,
+          status: 'in_progress',
+          children: nextChildren,
+        };
+      }
+      return {
+        ...n,
+        children: nextChildren,
+      };
+    });
+
+  return transform(nodes);
+}
+
 export function cycleNodeStatusInTree(nodes: StudyTopicNode[], targetId: string): StudyTopicNode[] {
-  return nodes.map((n) => ({
-    ...n,
-    status: n.id === targetId ? NEXT_STATUS[n.status] : n.status,
-    children: cycleNodeStatusInTree(n.children, targetId),
-  }));
+  const hit = findTopicPathByIdOrTitle(nodes, targetId);
+  if (!hit) return nodes;
+  const nextStatus = NEXT_STATUS[hit.node.status];
+  return setNodeStatusWithHierarchy(nodes, hit.node.id, nextStatus);
 }
 
 export function addRootTopic(
@@ -331,16 +427,44 @@ export function syncTopicStatusByTitle(
   title: string,
   status: TopicStatus,
 ): StudyTopicNode[] {
-  const key = normalizeTitleKey(title);
-  return nodes.map((n) => {
-    const nKey = normalizeTitleKey(n.title);
-    const matches = n.id === topicId || (Boolean(key) && nKey === key);
-    return {
-      ...n,
-      status: matches ? status : n.status,
-      children: syncTopicStatusByTitle(n.children, topicId, title, status),
-    };
-  });
+  const byId = findTopicPathByIdOrTitle(nodes, topicId);
+  if (byId) {
+    return setNodeStatusWithHierarchy(nodes, byId.node.id, status);
+  }
+  const byTitle = findTopicPathByIdOrTitle(nodes, title);
+  if (byTitle) {
+    return setNodeStatusWithHierarchy(nodes, byTitle.node.id, status);
+  }
+  return nodes;
+}
+
+export function formatRoadmapForPrompt(
+  nodes: StudyTopicNode[],
+  activeTopicId?: string | null,
+  maxLines = 70,
+): string {
+  if (!nodes || nodes.length === 0) return '';
+  const statusTag: Record<TopicStatus, string> = {
+    pending: 'TODO',
+    in_progress: 'ACTIVE',
+    derived: 'DERIVED',
+    mastered: 'MASTERED',
+  };
+  const lines: string[] = [];
+  const walk = (list: StudyTopicNode[], depth: number) => {
+    for (const n of list) {
+      if (lines.length >= maxLines) return;
+      const indent = '  '.repeat(depth);
+      const marker = n.id === activeTopicId ? ' <-- CURRENT' : '';
+      lines.push(`${indent}- [${statusTag[n.status]}] (${n.level}) ${n.title}${marker}`);
+      if (n.children.length > 0) walk(n.children, depth + 1);
+    }
+  };
+  walk(nodes, 0);
+  if (lines.length >= maxLines) {
+    lines.push('  ... (truncated for brevity)');
+  }
+  return lines.join('\n');
 }
 
 export function recoverRoadmapFromMessages(messages: ChatMessage[]): StudyTopicNode[] {
