@@ -50,6 +50,7 @@ export class ProjectStore {
   private readonly appStatePath: string;
   private readonly indexesDir: string;
   private readonly sessionsDir: string;
+  private saveQueues = new Map<string, Promise<void>>();
 
   constructor(userDataPath: string) {
     this.dataDir = path.join(userDataPath, 'socratic-study-data');
@@ -91,6 +92,16 @@ export class ProjectStore {
       ...(detail ?? {}),
     });
     fs.appendFileSync(logPath, `${entry}\n`, 'utf-8');
+  }
+
+  appendActivityLogAsync(projectId: string, action: string, detail?: Record<string, unknown>): void {
+    const logPath = path.join(this.sessionsDir, `${projectId}-activity.jsonl`);
+    const entry = JSON.stringify({
+      ts: new Date().toISOString(),
+      action,
+      ...(detail ?? {}),
+    });
+    fs.promises.appendFile(logPath, `${entry}\n`, 'utf-8').catch(() => {});
   }
 
   listProjects(): StudyProject[] {
@@ -340,7 +351,7 @@ export class ProjectStore {
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     const sessFile = path.join(this.sessionsDir, `${projectId}.json`);
     const tmpFile = path.join(this.sessionsDir, `${projectId}.tmp.json`);
-    const payload = JSON.stringify(state, null, 2);
+    const payload = JSON.stringify(state);
     fs.writeFileSync(tmpFile, payload, 'utf-8');
     fs.renameSync(tmpFile, sessFile);
 
@@ -351,6 +362,34 @@ export class ProjectStore {
       const backupFile = path.join(this.sessionsDir, `${projectId}.backup.json`);
       fs.writeFileSync(backupFile, payload, 'utf-8');
     }
+  }
+
+  saveSessionAsync(projectId: string, state: ProjectSessionState): Promise<void> {
+    const prev = this.saveQueues.get(projectId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        await fs.promises.mkdir(this.sessionsDir, { recursive: true });
+        const sessFile = path.join(this.sessionsDir, `${projectId}.json`);
+        const tmpFile = path.join(this.sessionsDir, `${projectId}.tmp.json`);
+        const payload = JSON.stringify(state);
+        await fs.promises.writeFile(tmpFile, payload, 'utf-8');
+        await fs.promises.rename(tmpFile, sessFile);
+
+        const hasChatContent =
+          (state.threads?.length ?? 0) > 1 ||
+          Boolean(state.threads?.some((t) => (t.messages?.length ?? 0) > 0));
+        if (hasChatContent) {
+          const backupFile = path.join(this.sessionsDir, `${projectId}.backup.json`);
+          await fs.promises.writeFile(backupFile, payload, 'utf-8');
+        }
+      });
+    this.saveQueues.set(projectId, next);
+    return next;
+  }
+
+  async flushPendingSaves(): Promise<void> {
+    await Promise.allSettled(Array.from(this.saveQueues.values()));
   }
 
   /**

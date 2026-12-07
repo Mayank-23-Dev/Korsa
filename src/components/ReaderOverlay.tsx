@@ -95,6 +95,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [target, pinnedSplit, totalPages, onClose]);
 
+  const loadedPageRef = useRef<number | undefined>(target?.page);
+  loadedPageRef.current = target?.page;
+
   useEffect(() => {
     if (!target) return;
     let cancelled = false;
@@ -105,8 +108,9 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
     setShowBookmarkBox(false);
     setScale(1.0);
 
+    let localImageUrl: string | null = null;
     const cleanup = () => {
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      if (localImageUrl) URL.revokeObjectURL(localImageUrl);
       if (pdfDocRef.current) {
         pdfDocRef.current.destroy().catch(() => {});
         pdfDocRef.current = null;
@@ -131,7 +135,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           }
           pdfDocRef.current = doc;
           setTotalPages(doc.numPages);
-          const initialPage = Math.min(Math.max(1, target.page ?? 1), doc.numPages);
+          const initialPage = Math.min(Math.max(1, loadedPageRef.current ?? 1), doc.numPages);
           setPageNum(initialPage);
         } else if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) {
           const bytes = await api.fs.readBinaryFile(target.absPath);
@@ -146,6 +150,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
                   : 'image/jpeg';
           const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
           const url = URL.createObjectURL(blob);
+          localImageUrl = url;
           setImageUrl(url);
         } else if (['.md', '.txt', '.py', '.java', '.c', '.cpp', '.ts', '.tsx', '.js', '.json'].includes(ext)) {
           const text = await api.fs.readTextFile(target.absPath);
@@ -167,7 +172,15 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
       cleanup();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.absPath, target?.page]);
+  }, [target?.absPath]);
+
+  // Fast page jump when clicking another diagram/page inside an already-open PDF
+  useEffect(() => {
+    if (!target || target.ext.toLowerCase() !== '.pdf' || !pdfDocRef.current) return;
+    if (typeof target.page === 'number' && target.page >= 1) {
+      setPageNum(Math.min(target.page, totalPages));
+    }
+  }, [target?.absPath, target?.page, totalPages]);
 
   // Render PDF page + aligned selectable TextLayer
   useEffect(() => {
@@ -217,7 +230,8 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           }
         }
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const maxDpr = window.innerWidth < 768 ? 1.5 : 2;
+        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
         const viewport = page.getViewport({ scale: effectiveScale });
         canvas.width = Math.floor(viewport.width * dpr);
         canvas.height = Math.floor(viewport.height * dpr);
@@ -325,7 +339,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
           ? ({ '--split-w': `${splitWidth}px` } as React.CSSProperties)
           : undefined
       }
-      className={`titlebar-no-drag flex flex-col overflow-hidden border-white/[0.1] bg-[#121317]/98 backdrop-blur-2xl ${
+      className={`titlebar-no-drag flex flex-col overflow-hidden border-white/[0.1] bg-[#121317] ${
         pinnedSplit
           ? 'h-full w-full min-w-[300px] max-w-[780px] shrink-0 border-l md:w-[var(--split-w,460px)]'
           : isPdf || isImage
@@ -672,7 +686,7 @@ export const ReaderOverlay: React.FC<ReaderOverlayProps> = ({
 
   return (
     <div
-      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-center justify-center bg-black/72 p-3 backdrop-blur-md md:p-5"
+      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-[60] flex items-center justify-center bg-black/80 p-3 md:p-5"
       onClick={onClose}
     >
       {readerCard}

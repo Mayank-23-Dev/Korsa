@@ -167,7 +167,9 @@ const studyAPI = {
     get: (): Promise<AiProviderConfig> => ipcRenderer.invoke('aiSettings:get'),
     save: (patch: Partial<AiProviderConfig>): Promise<AiProviderConfig> =>
       ipcRenderer.invoke('aiSettings:save', patch),
-    test: (cfg: AiProviderConfig): Promise<{ ok: boolean; message: string; models?: string[] }> =>
+    test: (
+      cfg: AiProviderConfig,
+    ): Promise<{ ok: boolean; message: string; models?: string[]; modelDetails?: AgyModelInfo[] }> =>
       ipcRenderer.invoke('aiSettings:test', cfg),
   },
   companion: {

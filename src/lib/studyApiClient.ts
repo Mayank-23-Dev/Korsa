@@ -10,6 +10,7 @@ import type {
 import type { StudyAPI } from '../../electron/preload';
 import type { AppGlobalState, ProjectSessionState } from '../../electron/services/projectStore';
 import {
+  fetchAvailableGeminiModels,
   GEMINI_PRESET_MODELS,
   streamGeminiTurn,
   streamOpenAiCompatTurn,
@@ -28,7 +29,7 @@ import {
   getMobileAppState,
   getMobilePairConnection,
   getMobileProjectMeta,
-  listMobileCourseFiles,
+  listMobileCourseTextFiles,
   listMobileProjects,
   readMobileFileByPath,
   readMobileSession,
@@ -103,7 +104,7 @@ async function buildOfflineMobileContext(projectRootOrId: string, prompt: string
 
   const [meta, files] = await Promise.all([
     getMobileProjectMeta(matched.id),
-    listMobileCourseFiles(matched.id),
+    listMobileCourseTextFiles(matched.id),
   ]);
 
   const terms = prompt
@@ -284,7 +285,7 @@ function createMobileFallbackAPI(): StudyAPI {
       saveIndex: async (projectId, idx) => saveMobileSourceIndex(projectId, idx),
     },
     agy: {
-      listModels: async (): Promise<AgyModelInfo[]> => {
+      listModels: async (forceRefresh = false): Promise<AgyModelInfo[]> => {
         const cfg = await getMobileAiConfig();
         const conn = await getMobilePairConnection();
         const onlineUrl = cfg.activeEngine === 'agy' ? await resolveReachableLaptopUrl(conn) : null;
@@ -303,6 +304,19 @@ function createMobileFallbackAPI(): StudyAPI {
         }
         if (cfg.activeEngine === 'openai-compat') {
           return [{ slug: cfg.openaiModel, name: `${cfg.openaiModel} (Custom / Groq / OpenRouter)` }];
+        }
+        if (cfg.geminiApiKey.trim()) {
+          try {
+            const live = await fetchAvailableGeminiModels(cfg.geminiApiKey, { forceRefresh });
+            if (live.length > 0) {
+              if (cfg.geminiModel && !live.some((m) => m.slug === cfg.geminiModel)) {
+                return [{ slug: cfg.geminiModel, name: cfg.geminiModel }, ...live];
+              }
+              return live;
+            }
+          } catch {
+            // fallback cleanly below
+          }
         }
         return GEMINI_PRESET_MODELS;
       },

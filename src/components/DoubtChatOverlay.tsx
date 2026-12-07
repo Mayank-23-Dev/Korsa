@@ -44,6 +44,108 @@ const QUICK_DOUBT_PROMPTS = [
   { label: 'Exam / numerical example', prompt: 'Show a concrete small example or numerical trace demonstrating this exact point.' },
 ];
 
+interface DoubtMessageItemProps {
+  m: ChatMessage;
+  selectedText: string;
+  sourceLabel?: string;
+  onSaveToNotes?: (text: string, topicTitle?: string) => void;
+  onOpenAiSettings?: () => void;
+}
+
+const DoubtMessageItem = React.memo<DoubtMessageItemProps>(
+  ({ m, selectedText, sourceLabel, onSaveToNotes, onOpenAiSettings }) => {
+    const [justSaved, setJustSaved] = useState(false);
+
+    const rendered = useMemo(() => {
+      if (!m.content) return null;
+      return (
+        <div className="study-prose text-xs sm:text-[13px]">
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm, remarkMath]}
+            rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+          >
+            {normalizeStudyMarkdown(m.content)}
+          </ReactMarkdown>
+        </div>
+      );
+    }, [m.content]);
+
+    return (
+      <div
+        className={`rounded-xl border p-3.5 ${
+          m.role === 'user'
+            ? 'ml-6 border-[#4f7cff]/35 bg-[#1b2234]/75 text-white'
+            : 'border-white/[0.08] bg-[#0e1015]/95 text-[#e7e5e4]'
+        }`}
+      >
+        <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+          <span className="font-semibold text-[#9ca3af]">
+            {m.role === 'user' ? 'Your Doubt' : 'Korsa Doubt Helper'}
+          </span>
+          {m.role === 'assistant' && !m.streaming && m.content.trim() && onSaveToNotes && (
+            <button
+              type="button"
+              onClick={() => {
+                onSaveToNotes(
+                  `### Doubt: ${selectedText.slice(0, 80)}${selectedText.length > 80 ? '…' : ''}\n\n${m.content}`,
+                  sourceLabel,
+                );
+                setJustSaved(true);
+                window.setTimeout(() => setJustSaved(false), 1800);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-[#fbbf24] hover:bg-white/[0.08]"
+            >
+              {justSaved ? (
+                <>
+                  <Check className="h-3 w-3 text-[#34d399]" />
+                  <span className="text-[#34d399]">Saved</span>
+                </>
+              ) : (
+                <>
+                  <BookmarkPlus className="h-3 w-3" />
+                  <span>Save Note</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        {m.error && (
+          <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-red-300">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
+              <span>{m.error}</span>
+            </div>
+            {onOpenAiSettings && (
+              <button
+                type="button"
+                onClick={onOpenAiSettings}
+                className="shrink-0 rounded-md border border-[#4f7cff]/40 bg-[#4f7cff]/20 px-2 py-0.5 text-[10.5px] font-medium text-[#93c5fd] hover:bg-[#4f7cff]/30"
+              >
+                AI Keys
+              </button>
+            )}
+          </div>
+        )}
+
+        {rendered ? (
+          rendered
+        ) : m.streaming ? (
+          <div className="inline-flex items-center gap-2 text-xs text-[#93c5fd]">
+            <span className="flex gap-1">
+              <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              <span className="typing-dot typing-dot-2 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              <span className="typing-dot typing-dot-3 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+            </span>
+            <span>Clarifying…</span>
+          </div>
+        ) : null}
+      </div>
+    );
+  },
+);
+DoubtMessageItem.displayName = 'DoubtMessageItem';
+
 export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
   target,
   projectId,
@@ -60,7 +162,6 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [isStreaming, setIsStreaming] = useState(false);
   const [draft, setDraft] = useState('');
-  const [savedMsgId, setSavedMsgId] = useState<string | null>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -98,7 +199,8 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
       }
 
       if (payload.event === 'step_update') {
-        if (payload.stepType === 'agent_response' && payload.textDelta) {
+        const isText = payload.stepType === 'agent_response' || payload.stepType === 'TEXT';
+        if (isText && payload.textDelta) {
           setMessages((prev) => {
             if (prev.length === 0) return prev;
             const next = [...prev];
@@ -112,6 +214,8 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
           });
         }
       } else if (payload.event === 'result') {
+        const isFailureStatus =
+          Boolean(payload.status) && payload.status!.toUpperCase() !== 'SUCCESS';
         setIsStreaming(false);
         setMessages((prev) => {
           if (prev.length === 0) return prev;
@@ -125,7 +229,7 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
               payload.response && payload.response.trim().length > (next[lastIdx].content?.length ?? 0)
                 ? payload.response
                 : next[lastIdx].content,
-            error: payload.error,
+            error: isFailureStatus ? payload.error || payload.status : payload.error,
           };
           return next;
         });
@@ -266,7 +370,7 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
   return (
     <div
       data-doubt-overlay="true"
-      className="titlebar-no-drag fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-md sm:items-center sm:p-4 md:top-[52px]"
+      className="titlebar-no-drag fixed inset-0 z-[70] flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4 md:top-[52px]"
       onClick={onClose}
     >
       <div
@@ -385,84 +489,14 @@ export const DoubtChatOverlay: React.FC<DoubtChatOverlayProps> = ({
           ) : (
             <div className="space-y-3">
               {messages.map((m) => (
-                <div
+                <DoubtMessageItem
                   key={m.id}
-                  className={`rounded-xl border p-3.5 ${
-                    m.role === 'user'
-                      ? 'ml-6 border-[#4f7cff]/35 bg-[#1b2234]/75 text-white'
-                      : 'border-white/[0.08] bg-[#0e1015]/95 text-[#e7e5e4]'
-                  }`}
-                >
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="font-semibold text-[#9ca3af]">
-                      {m.role === 'user' ? 'Your Doubt' : 'Korsa Doubt Helper'}
-                    </span>
-                    {m.role === 'assistant' && !m.streaming && m.content.trim() && onSaveToNotes && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSaveToNotes(
-                            `### Doubt: ${target.selectedText.slice(0, 80)}${target.selectedText.length > 80 ? '…' : ''}\n\n${m.content}`,
-                            target.sourceLabel,
-                          );
-                          setSavedMsgId(m.id);
-                          window.setTimeout(() => setSavedMsgId(null), 1800);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-[#fbbf24] hover:bg-white/[0.08]"
-                      >
-                        {savedMsgId === m.id ? (
-                          <>
-                            <Check className="h-3 w-3 text-[#34d399]" />
-                            <span className="text-[#34d399]">Saved</span>
-                          </>
-                        ) : (
-                          <>
-                            <BookmarkPlus className="h-3 w-3" />
-                            <span>Save Note</span>
-                          </>
-                        )}
-                      </button>
-                    )}
-                  </div>
-
-                  {m.error && (
-                    <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-red-300">
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
-                        <span>{m.error}</span>
-                      </div>
-                      {onOpenAiSettings && (
-                        <button
-                          type="button"
-                          onClick={onOpenAiSettings}
-                          className="shrink-0 rounded-md border border-[#4f7cff]/40 bg-[#4f7cff]/20 px-2 py-0.5 text-[10.5px] font-medium text-[#93c5fd] hover:bg-[#4f7cff]/30"
-                        >
-                          AI Keys
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {m.content ? (
-                    <div className="study-prose text-xs sm:text-[13px]">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm, remarkMath]}
-                        rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
-                      >
-                        {normalizeStudyMarkdown(m.content)}
-                      </ReactMarkdown>
-                    </div>
-                  ) : m.streaming ? (
-                    <div className="inline-flex items-center gap-2 text-xs text-[#93c5fd]">
-                      <span className="flex gap-1">
-                        <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                        <span className="typing-dot typing-dot-2 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                        <span className="typing-dot typing-dot-3 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                      </span>
-                      <span>Clarifying…</span>
-                    </div>
-                  ) : null}
-                </div>
+                  m={m}
+                  selectedText={target.selectedText}
+                  sourceLabel={target.sourceLabel}
+                  onSaveToNotes={onSaveToNotes}
+                  onOpenAiSettings={onOpenAiSettings}
+                />
               ))}
             </div>
           )}
@@ -641,19 +675,27 @@ export const SelectionAskDoubtFloater: React.FC<SelectionAskDoubtFloaterProps> =
     };
 
     const onSelectionChange = () => scheduleEval(140);
+    const onScrollEval = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        setFloater((prev) => (prev ? null : prev));
+        return;
+      }
+      scheduleEval(140);
+    };
     const onPointerRelease = () => scheduleEval(50);
 
     document.addEventListener('selectionchange', onSelectionChange);
     document.addEventListener('mouseup', onPointerRelease);
     document.addEventListener('touchend', onPointerRelease, { passive: true });
-    window.addEventListener('scroll', onSelectionChange, true);
+    window.addEventListener('scroll', onScrollEval, true);
 
     return () => {
       if (timer !== null) window.clearTimeout(timer);
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('mouseup', onPointerRelease);
       document.removeEventListener('touchend', onPointerRelease);
-      window.removeEventListener('scroll', onSelectionChange, true);
+      window.removeEventListener('scroll', onScrollEval, true);
     };
   }, [disabled]);
 
@@ -662,7 +704,7 @@ export const SelectionAskDoubtFloater: React.FC<SelectionAskDoubtFloaterProps> =
   return (
     <div
       style={{ left: `${floater.left}px`, top: `${floater.top}px` }}
-      className="fixed z-50 -translate-x-1/2"
+      className="fixed z-[70] -translate-x-1/2"
       onMouseDown={(e) => {
         // Keep current selection alive until click triggers
         e.preventDefault();
@@ -685,7 +727,7 @@ export const SelectionAskDoubtFloater: React.FC<SelectionAskDoubtFloaterProps> =
           }
           onAskDoubt(chosen);
         }}
-        className="animate-scale-in inline-flex items-center gap-1.5 rounded-full border border-[#4f7cff]/60 bg-[#121622]/95 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_8px_28px_rgba(0,0,0,0.65),0_0_0_1px_rgba(79,124,255,0.28)] backdrop-blur-xl transition hover:border-[#6094ff] hover:bg-[#1a2236] active:scale-[0.96]"
+        className="animate-scale-in inline-flex items-center gap-1.5 rounded-full border border-[#4f7cff]/60 bg-[#121622] px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_8px_28px_rgba(0,0,0,0.65),0_0_0_1px_rgba(79,124,255,0.28)] transition hover:border-[#6094ff] hover:bg-[#1a2236] active:scale-[0.96]"
       >
         <MessageCircleQuestion className="h-3.5 w-3.5 text-[#6094ff]" />
         <span>Ask Doubt</span>

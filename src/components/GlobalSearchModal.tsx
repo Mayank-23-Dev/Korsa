@@ -93,11 +93,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
   return (
     <div
-      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-start justify-center bg-black/72 px-3 pt-10 backdrop-blur-md sm:px-4 sm:pt-14"
+      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-start justify-center bg-black/80 px-3 pt-10 sm:px-4 sm:pt-14"
       onClick={onClose}
     >
       <div
-        className="animate-scale-in w-full max-w-2xl overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317]/98 shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-2xl"
+        className="animate-scale-in w-full max-w-2xl overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317] shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-[54px] items-center gap-3 border-b border-white/[0.07] bg-[#14161b] px-4">

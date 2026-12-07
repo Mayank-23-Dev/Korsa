@@ -20,9 +20,18 @@ import {
   Globe,
   Plus,
   SlidersHorizontal,
+  FolderPlus,
+  FileUp,
+  Loader2,
 } from 'lucide-react';
 import type { ChatThread, DiagramRef, FileNode, SourceIndex } from '@/types/study';
-import { getStudyAPI } from '@/lib/studyApiClient';
+import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
+import {
+  hasNativeDirectoryPicker,
+  normalizeWebkitFileList,
+  pickMobileDirectoryFiles,
+  type MobileImportedFileInput,
+} from '@/lib/mobileVault';
 
 /** Modern filled cobalt-blue folder icon inspired by Taskplus sidebar design. */
 const SidebarFolderIcon: React.FC<{ open: boolean; className?: string }> = ({
@@ -168,6 +177,12 @@ interface SourceTreeSidebarProps {
   onRestoreExcludedPath: (relPath: string) => Promise<void>;
   onRestoreAllExcluded: () => Promise<void>;
   onAddExternalPaths: (absPaths: string[]) => Promise<void>;
+  onAddMobileFiles?: (
+    items: MobileImportedFileInput[],
+    folderPrefix?: string,
+    onProgress?: (done: number, total: number, currentFile?: string) => void,
+  ) => Promise<void>;
+  onCreateMobileFolder?: (folderPath: string) => Promise<void>;
   onVirtualDrop: (
     draggedRelPath: string,
     targetRelPath: string,
@@ -176,7 +191,7 @@ interface SourceTreeSidebarProps {
   onResetVirtualLayout: () => Promise<void>;
 }
 
-export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
+export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = React.memo(({
   projectId,
   width,
   tree,
@@ -207,9 +222,12 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
   onRestoreExcludedPath,
   onRestoreAllExcluded,
   onAddExternalPaths,
+  onAddMobileFiles,
+  onCreateMobileFolder,
   onVirtualDrop,
   onResetVirtualLayout,
 }) => {
+  const isDesktop = isElectronDesktop();
   const [tab, setTab] = useState<'tree' | 'diagrams' | 'chats'>('tree');
   const [query, setQuery] = useState('');
   const [newChatTitle, setNewChatTitle] = useState('');
@@ -233,7 +251,71 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
   } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const mobileDirInputRef = useRef<HTMLInputElement>(null);
+  const mobileFilesInputRef = useRef<HTMLInputElement>(null);
   const lastExpandedProjectRef = useRef<string | null>(null);
+  const [creatingMobileFolder, setCreatingMobileFolder] = useState(false);
+  const [newFolderDraft, setNewFolderDraft] = useState('');
+  const [mobileTargetFolder, setMobileTargetFolder] = useState<string>('');
+  const [mobileImportStatus, setMobileImportStatus] = useState<string | null>(null);
+
+  const runMobileImport = async (items: MobileImportedFileInput[], folderPrefix?: string) => {
+    if (!onAddMobileFiles || items.length === 0) return;
+    setActionError(null);
+    setMobileImportStatus(`Importing ${items.length} file${items.length === 1 ? '' : 's'}…`);
+    try {
+      await onAddMobileFiles(items, folderPrefix, (done, total, currentFile) => {
+        setMobileImportStatus(
+          currentFile ? `Indexing ${done}/${total}: ${currentFile}` : `Indexing ${done}/${total}…`,
+        );
+      });
+      if (folderPrefix) {
+        onChangeExpandedFolders(Array.from(new Set([...expandedFolders, folderPrefix])));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMobileImportStatus(null);
+      setMobileTargetFolder('');
+    }
+  };
+
+  const handleMobilePickFolder = async () => {
+    setActionError(null);
+    if (!hasNativeDirectoryPicker()) {
+      mobileDirInputRef.current?.click();
+      return;
+    }
+    try {
+      const res = await pickMobileDirectoryFiles();
+      if (!res) return;
+      if (res.files.length === 0) {
+        setActionError('Selected folder is empty.');
+        return;
+      }
+      const prefix = mobileTargetFolder
+        ? `${mobileTargetFolder}/${res.folderName}`
+        : res.folderName;
+      await runMobileImport(res.files, prefix);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const commitCreateMobileFolder = async () => {
+    const clean = newFolderDraft.trim().replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '');
+    setCreatingMobileFolder(false);
+    setNewFolderDraft('');
+    if (!clean || !onCreateMobileFolder) return;
+    setActionError(null);
+    try {
+      await onCreateMobileFolder(clean);
+      onChangeExpandedFolders(Array.from(new Set([...expandedFolders, clean])));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const visibleTree = useMemo(
     () => applyVirtualLayout(excludeTreeNodes(tree, excludedPaths), virtualMoves, virtualOrder),
@@ -311,7 +393,7 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
 
   const renderIcon = (node: FileNode, isOpen: boolean) => {
     if (node.isDir) {
-      return <SidebarFolderIcon open={isOpen} className="h-[17px] w-[17px] shrink-0 drop-shadow-[0_1px_4px_rgba(59,102,245,0.28)]" />;
+      return <SidebarFolderIcon open={isOpen} className="h-[17px] w-[17px] shrink-0" />;
     }
     return <SidebarFileIcon ext={node.ext} className="h-[17px] w-[17px] shrink-0" />;
   };
@@ -513,6 +595,21 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
             </span>
           )}
 
+          {!isRenaming && !isDesktop && node.isDir && onAddMobileFiles && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMobileTargetFolder(node.relPath);
+                mobileFilesInputRef.current?.click();
+              }}
+              className="shrink-0 rounded p-1 text-[#71717a] hover:bg-[#27272a] hover:text-[#6094ff]"
+              title={`Add files into "${node.name}"`}
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           {!isRenaming && (
             <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex">
               <button
@@ -625,7 +722,7 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
       }}
       onDrop={handleSidebarDrop}
       style={width ? ({ '--panel-w': `${width}px` } as React.CSSProperties) : undefined}
-      className="animate-slide-left relative z-20 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-r border-white/[0.08] bg-[#121317]/95 backdrop-blur-xl md:w-[var(--panel-w,308px)]"
+      className="animate-slide-left relative z-20 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-r border-white/[0.08] bg-[#121317] md:w-[var(--panel-w,308px)]"
     >
       {isExternalDragOver && (
         <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[#4f7cff] bg-[#111216]/92 p-4 text-center backdrop-blur-sm">
@@ -744,36 +841,146 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
 
         {/* Selection summary strip */}
         {tab === 'tree' && (
-          <div className="mt-2.5 flex items-center justify-between px-1 pt-1 text-[11.5px] text-[#71717a]">
-            <span className="tabular-nums">
-              <strong className="font-semibold text-[#6094ff]">{selectedPaths.length}</strong> / {allFiles.length} in context
-            </span>
-            <div className="flex items-center gap-2.5">
-              {hasVirtualLayout && (
+          <div className="mt-2.5 space-y-2 px-1 pt-1 text-[11.5px] text-[#71717a]">
+            <div className="flex items-center justify-between">
+              <span className="tabular-nums">
+                <strong className="font-semibold text-[#6094ff]">{selectedPaths.length}</strong> / {allFiles.length} in context
+              </span>
+              <div className="flex items-center gap-2.5">
+                {hasVirtualLayout && (
+                  <button
+                    type="button"
+                    onClick={onResetVirtualLayout}
+                    className="text-[#71717a] transition hover:text-[#6094ff]"
+                    title="Reset sidebar folder order back to disk structure"
+                  >
+                    Reset
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onResetVirtualLayout}
-                  className="text-[#71717a] transition hover:text-[#6094ff]"
-                  title="Reset sidebar folder order back to disk structure"
+                  onClick={() => onChangeSelectedPaths(allFiles.map((f) => f.relPath))}
+                  className="font-medium text-stone-400 transition hover:text-[#6094ff]"
                 >
-                  Reset
+                  All
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onChangeSelectedPaths(allFiles.map((f) => f.relPath))}
-                className="font-medium text-stone-400 transition hover:text-[#6094ff]"
-              >
-                All
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeSelectedPaths([])}
-                className="font-medium text-stone-400 transition hover:text-[#f07850]"
-              >
-                Clear
-              </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectedPaths([])}
+                  className="font-medium text-stone-400 transition hover:text-[#f07850]"
+                >
+                  Clear
+                </button>
+              </div>
             </div>
+
+            {!isDesktop && onAddMobileFiles && (
+              <div className="space-y-1.5">
+                <input
+                  ref={mobileDirInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                  onChange={(e) => {
+                    const list = e.target.files;
+                    if (!list || list.length === 0) return;
+                    const normalized = normalizeWebkitFileList(list, false);
+                    e.target.value = '';
+                    void runMobileImport(normalized.files, mobileTargetFolder || undefined);
+                  }}
+                />
+                <input
+                  ref={mobileFilesInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const list = e.target.files;
+                    if (!list || list.length === 0) return;
+                    const normalized = normalizeWebkitFileList(list, false);
+                    e.target.value = '';
+                    void runMobileImport(normalized.files, mobileTargetFolder || undefined);
+                  }}
+                />
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={Boolean(mobileImportStatus)}
+                    onClick={() => {
+                      setMobileTargetFolder('');
+                      void handleMobilePickFolder();
+                    }}
+                    className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[#4f7cff]/35 bg-[#4f7cff]/12 px-2 text-[11px] font-medium text-[#93b7ff] transition hover:bg-[#4f7cff]/20 disabled:opacity-40"
+                    title="Import a folder from phone storage"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Add Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(mobileImportStatus)}
+                    onClick={() => {
+                      setMobileTargetFolder('');
+                      mobileFilesInputRef.current?.click();
+                    }}
+                    className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 text-[11px] font-medium text-stone-200 transition hover:border-white/20 hover:bg-white/[0.08] disabled:opacity-40"
+                    title="Upload files from phone storage"
+                  >
+                    <FileUp className="h-3.5 w-3.5 shrink-0 text-[#34d399]" />
+                    <span className="truncate">Add Files</span>
+                  </button>
+                  {onCreateMobileFolder && (
+                    <button
+                      type="button"
+                      disabled={Boolean(mobileImportStatus)}
+                      onClick={() => setCreatingMobileFolder((v) => !v)}
+                      className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 text-[11px] font-medium text-stone-200 transition hover:border-white/20 hover:bg-white/[0.08] disabled:opacity-40"
+                      title="Create an empty folder"
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
+                      <span className="truncate">New Folder</span>
+                    </button>
+                  )}
+                </div>
+
+                {creatingMobileFolder && (
+                  <div className="flex items-center gap-1.5 rounded-lg border border-[#4f7cff]/40 bg-[#0c0d11] px-2 py-1">
+                    <input
+                      autoFocus
+                      value={newFolderDraft}
+                      onChange={(e) => setNewFolderDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void commitCreateMobileFolder();
+                        } else if (e.key === 'Escape') {
+                          setCreatingMobileFolder(false);
+                          setNewFolderDraft('');
+                        }
+                      }}
+                      placeholder="Folder name (e.g. Unit 1)"
+                      className="min-w-0 flex-1 bg-transparent text-xs text-white placeholder-[#52525b] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void commitCreateMobileFolder()}
+                      className="rounded bg-[#4f7cff] px-2 py-0.5 text-[10.5px] font-semibold text-white"
+                    >
+                      Add
+                    </button>
+                  </div>
+                )}
+
+                {mobileImportStatus && (
+                  <div className="flex items-center gap-2 rounded-lg border border-[#4f7cff]/30 bg-[#4f7cff]/10 px-2.5 py-1.5 text-[11px] text-[#93c5fd]">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    <span className="truncate">{mobileImportStatus}</span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1230,4 +1437,5 @@ export const SourceTreeSidebar: React.FC<SourceTreeSidebarProps> = ({
       )}
     </aside>
   );
-};
+});
+SourceTreeSidebar.displayName = 'SourceTreeSidebar';

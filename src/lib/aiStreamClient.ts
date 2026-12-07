@@ -1,4 +1,4 @@
-import type { AgyStreamPayload, AiProviderConfig } from '@/types/study';
+import type { AgyModelInfo, AgyStreamPayload, AiProviderConfig } from '@/types/study';
 
 export interface AiTurnAttachment {
   mimeType: string;
@@ -30,11 +30,119 @@ export interface StreamTurnParams {
   onEvent: (payload: AgyStreamPayload) => void;
 }
 
-export const GEMINI_PRESET_MODELS = [
+export const GEMINI_PRESET_MODELS: AgyModelInfo[] = [
   { slug: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (Fast & Balanced)' },
   { slug: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro (Deep Reasoning)' },
+  { slug: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash-Lite (Ultra Fast)' },
   { slug: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash' },
 ];
+
+interface RawGeminiModelEntry {
+  name?: string;
+  displayName?: string;
+  supportedGenerationMethods?: string[];
+}
+
+const NON_CHAT_GEMINI_MODEL_RE =
+  /(?:embedding|imagen|veo|aqa|-tts\b|native-audio|image-generation|-image\b|robotics|computer-use)/i;
+
+function isUsableGeminiChatModel(entry: RawGeminiModelEntry): boolean {
+  const slug = (entry.name || '').replace(/^models\//, '').trim();
+  if (!slug) return false;
+  if (NON_CHAT_GEMINI_MODEL_RE.test(slug)) return false;
+  const methods = entry.supportedGenerationMethods;
+  if (Array.isArray(methods) && methods.length > 0) {
+    return methods.includes('generateContent');
+  }
+  return slug.includes('gemini') || slug.includes('gemma');
+}
+
+function scoreGeminiModel(slug: string): number {
+  let score = 0;
+  if (slug.startsWith('gemini-')) score += 1000;
+  if (/gemini-3/i.test(slug)) score += 300;
+  else if (/gemini-2\.5/i.test(slug)) score += 250;
+  else if (/gemini-2\.0/i.test(slug)) score += 200;
+  else if (/gemini-1\.5/i.test(slug)) score += 100;
+  if (/flash/i.test(slug)) score += 40;
+  if (/pro/i.test(slug)) score += 30;
+  if (/latest/i.test(slug)) score += 15;
+  if (/exp|preview/i.test(slug)) score -= 10;
+  return score;
+}
+
+function extractApiErrorMessage(raw: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string } };
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    // not JSON
+  }
+  return (raw || fallback).trim().slice(0, 260);
+}
+
+const geminiModelsCache = new Map<string, { fetchedAt: number; models: AgyModelInfo[] }>();
+
+export async function fetchAvailableGeminiModels(
+  apiKey: string,
+  options?: { forceRefresh?: boolean; signal?: AbortSignal },
+): Promise<AgyModelInfo[]> {
+  const key = apiKey.trim();
+  if (!key) return [];
+
+  const cached = geminiModelsCache.get(key);
+  if (!options?.forceRefresh && cached && Date.now() - cached.fetchedAt < 5 * 60_000) {
+    return cached.models;
+  }
+
+  const collected: RawGeminiModelEntry[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 5; page++) {
+    const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
+    url.searchParams.set('pageSize', '1000');
+    url.searchParams.set('key', key);
+    if (pageToken) url.searchParams.set('pageToken', pageToken);
+
+    const res = await fetch(url.toString(), { signal: options?.signal });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`HTTP ${res.status}: ${extractApiErrorMessage(errText, res.statusText)}`);
+    }
+
+    const data = (await res.json()) as {
+      models?: RawGeminiModelEntry[];
+      nextPageToken?: string;
+    };
+    if (Array.isArray(data.models)) {
+      collected.push(...data.models);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+
+  const seen = new Set<string>();
+  const usable: AgyModelInfo[] = [];
+  for (const entry of collected) {
+    if (!isUsableGeminiChatModel(entry)) continue;
+    const slug = (entry.name || '').replace(/^models\//, '').trim();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    const display = entry.displayName?.trim();
+    usable.push({
+      slug,
+      name: display && display.toLowerCase() !== slug.toLowerCase() ? `${display} (${slug})` : slug,
+    });
+  }
+
+  usable.sort((a, b) => {
+    const diff = scoreGeminiModel(b.slug) - scoreGeminiModel(a.slug);
+    return diff !== 0 ? diff : a.slug.localeCompare(b.slug);
+  });
+
+  geminiModelsCache.set(key, { fetchedAt: Date.now(), models: usable });
+  return usable;
+}
 
 export const OPENAI_COMPAT_PRESETS = [
   {
@@ -106,10 +214,13 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
     return;
   }
 
-  let activeModel =
+  let activeModel = (
     params.modelOverride && !params.modelOverride.includes('/')
       ? params.modelOverride
-      : params.config.geminiModel || 'gemini-2.5-flash';
+      : params.config.geminiModel || 'gemini-2.5-flash'
+  )
+    .replace(/^models\//, '')
+    .trim();
 
   const conversationId = `gemini-${activeModel}`;
   params.onEvent({
@@ -170,25 +281,17 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
     if (res.status === 404 && !retried404Fallback) {
       retried404Fallback = true;
       try {
-        const listRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-          { signal: params.signal },
-        );
-        if (listRes.ok) {
-          const listJson = (await listRes.json()) as {
-            models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-          };
-          const available = (listJson.models ?? [])
-            .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
-            .map((m) => (m.name || '').replace(/^models\//, ''))
-            .filter((n) => n.includes('gemini') && n !== activeModel);
-          const fallback =
-            available.find((n) => /gemini-2\.5-flash|gemini-2\.0-flash/i.test(n)) || available[0];
-          if (fallback) {
-            activeModel = fallback;
-            round -= 1;
-            continue;
-          }
+        const available = (
+          await fetchAvailableGeminiModels(apiKey, { signal: params.signal })
+        )
+          .map((m) => m.slug)
+          .filter((n) => n !== activeModel);
+        const fallback =
+          available.find((n) => /gemini-2\.5-flash|gemini-2\.0-flash/i.test(n)) || available[0];
+        if (fallback) {
+          activeModel = fallback;
+          round -= 1;
+          continue;
         }
       } catch {
         // Fall through to error reporting
@@ -200,7 +303,7 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
       params.onEvent({
         sessionId: params.sessionId,
         event: 'error',
-        error: `Gemini API (${res.status}): ${errText.slice(0, 320)}`,
+        error: `Gemini API (${res.status}): ${extractApiErrorMessage(errText, res.statusText)}`,
       });
       return;
     }
@@ -230,7 +333,7 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
               sessionId: params.sessionId,
               event: 'step_update',
               conversationId,
-              stepType: 'TEXT',
+              stepType: 'agent_response',
               stepIndex: stepIdx++,
               textDelta: part.text,
             });
@@ -262,7 +365,7 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
         sessionId: params.sessionId,
         event: 'step_update',
         conversationId,
-        stepType: 'TOOL_CALL',
+        stepType: 'tool',
         state: 'ACTIVE',
         stepIndex: toolStep,
         toolName: fc.name,
@@ -274,7 +377,7 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
         sessionId: params.sessionId,
         event: 'step_update',
         conversationId,
-        stepType: 'TOOL_CALL',
+        stepType: 'tool',
         state: 'DONE',
         stepIndex: toolStep,
         toolName: fc.name,
@@ -296,7 +399,7 @@ export async function streamGeminiTurn(params: StreamTurnParams): Promise<void> 
     sessionId: params.sessionId,
     event: 'result',
     conversationId,
-    status: 'success',
+    status: 'SUCCESS',
     response: finalText,
     usage: {
       input_tokens: totalInput,
@@ -439,7 +542,7 @@ export async function streamOpenAiCompatTurn(params: StreamTurnParams): Promise<
           sessionId: params.sessionId,
           event: 'step_update',
           conversationId,
-          stepType: 'TEXT',
+          stepType: 'agent_response',
           stepIndex: stepIdx++,
           textDelta: delta,
         });
@@ -453,7 +556,7 @@ export async function streamOpenAiCompatTurn(params: StreamTurnParams): Promise<
     sessionId: params.sessionId,
     event: 'result',
     conversationId,
-    status: 'success',
+    status: 'SUCCESS',
     response: fullText,
     usage: {
       input_tokens: inputTokens,
@@ -465,27 +568,24 @@ export async function streamOpenAiCompatTurn(params: StreamTurnParams): Promise<
 
 export async function testAiConnection(
   config: AiProviderConfig,
-): Promise<{ ok: boolean; message: string; models?: string[] }> {
+): Promise<{ ok: boolean; message: string; models?: string[]; modelDetails?: AgyModelInfo[] }> {
   try {
     if (config.activeEngine === 'gemini') {
       const key = config.geminiApiKey.trim();
       if (!key) return { ok: false, message: 'Enter a Gemini API key first.' };
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`,
-      );
-      if (!res.ok) {
-        const err = await res.text().catch(() => res.statusText);
-        return { ok: false, message: `HTTP ${res.status}: ${err.slice(0, 180)}` };
+      const available = await fetchAvailableGeminiModels(key, { forceRefresh: true });
+      const names = available.map((m) => m.slug);
+      if (names.length === 0) {
+        return {
+          ok: false,
+          message: 'Connected to Gemini API, but no generateContent models were returned for this key.',
+        };
       }
-      const data = (await res.json()) as { models?: Array<{ name?: string }> };
-      const names = (data.models ?? [])
-        .map((m) => (m.name || '').replace(/^models\//, ''))
-        .filter((n) => n.includes('gemini'))
-        .slice(0, 15);
       return {
         ok: true,
-        message: `Connected cleanly to Gemini API (${names.length} Gemini models available).`,
+        message: `Connected cleanly to Gemini API (${names.length} usable models available — choose one below).`,
         models: names,
+        modelDetails: available,
       };
     }
 
@@ -499,14 +599,17 @@ export async function testAiConnection(
       const res = await fetch(`${base}/models`, { headers });
       if (!res.ok) {
         const err = await res.text().catch(() => res.statusText);
-        return { ok: false, message: `HTTP ${res.status}: ${err.slice(0, 180)}` };
+        return { ok: false, message: `HTTP ${res.status}: ${extractApiErrorMessage(err, res.statusText)}` };
       }
       const data = (await res.json()) as { data?: Array<{ id?: string }> };
-      const models = (data.data ?? []).map((m) => m.id || '').filter(Boolean).slice(0, 15);
+      const models = Array.from(
+        new Set((data.data ?? []).map((m) => (m.id || '').trim()).filter(Boolean)),
+      ).sort((a, b) => a.localeCompare(b));
       return {
         ok: true,
-        message: `Connected cleanly to ${base} (${models.length} models listed).`,
+        message: `Connected cleanly to ${base} (${models.length} models listed — choose one below).`,
         models,
+        modelDetails: models.map((slug) => ({ slug, name: slug })),
       };
     }
 
@@ -626,31 +729,20 @@ export async function transcribeVoiceAudio(params: {
 
     // Dynamic model discovery if all preset Flash slugs 404'd
     if (lastRes?.status === 404) {
-      const listRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`,
-        { signal },
-      ).catch(() => null);
-      if (listRes?.ok) {
-        const listJson = (await listRes.json()) as {
-          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-        };
-        const discovered = (listJson.models ?? [])
-          .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
-          .map((m) => (m.name || '').replace(/^models\//, ''))
-          .find((n) => /gemini.*flash/i.test(n));
-        if (discovered) {
-          const res = await callWithModel(discovered);
-          lastRes = res;
-          if (res.ok) {
-            const data = (await res.json()) as {
-              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-            };
-            const text = (data.candidates?.[0]?.content?.parts ?? [])
-              .map((p) => p.text || '')
-              .join(' ')
-              .trim();
-            return { text, engine: 'Gemini Voice' };
-          }
+      const available = await fetchAvailableGeminiModels(geminiKey, { signal }).catch(() => []);
+      const discovered = available.find((m) => /flash/i.test(m.slug))?.slug ?? available[0]?.slug;
+      if (discovered) {
+        const res = await callWithModel(discovered);
+        lastRes = res;
+        if (res.ok) {
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = (data.candidates?.[0]?.content?.parts ?? [])
+            .map((p) => p.text || '')
+            .join(' ')
+            .trim();
+          return { text, engine: 'Gemini Voice' };
         }
       }
     }

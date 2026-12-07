@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(DirectoryPickerPlugin.class);
         super.onCreate(savedInstanceState);
 
         // Paint decor behind system bars dark obsidian; Capacitor SystemBars pads the WebView safely inside insets

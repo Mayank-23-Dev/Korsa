@@ -394,6 +394,25 @@ body,
   animation-delay: 0.32s;
 }
 
+.korsa-msg-item {
+  contain: layout style;
+}
+
+/* Mobile WebView performance guard: disable expensive blur readbacks & continuous decorative animations */
+@media (max-width: 767px), (pointer: coarse) {
+  [class*="backdrop-blur"] {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .animate-slide-up,
+  .animate-slide-left,
+  .animate-slide-right,
+  .animate-glow-breathe,
+  .animate-orbit {
+    animation: none !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in,
   .animate-slide-up,

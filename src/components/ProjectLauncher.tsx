@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   FolderPlus,
   UploadCloud,
@@ -14,17 +14,31 @@ import {
   QrCode,
   Search,
   Smartphone,
+  FileUp,
+  X,
+  Loader2,
 } from 'lucide-react';
 import type { StudyProject } from '@/types/study';
 import { Badge } from '@/components/ui/badge';
 import { GlowCard } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
+import {
+  hasNativeDirectoryPicker,
+  normalizeWebkitFileList,
+  pickMobileDirectoryFiles,
+  type MobileImportedFileInput,
+} from '@/lib/mobileVault';
 
 interface ProjectLauncherProps {
   projects: StudyProject[];
   isLoading: boolean;
   onCreateFromDirectory: (dirPath: string) => Promise<void>;
+  onCreateFromMobileFiles?: (
+    courseName: string,
+    items: MobileImportedFileInput[],
+    onProgress?: (done: number, total: number, currentFile?: string) => void,
+  ) => Promise<void>;
   onSelectProject: (project: StudyProject) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onOpenCourseQr?: (project: StudyProject) => void;
@@ -35,6 +49,7 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
   projects,
   isLoading,
   onCreateFromDirectory,
+  onCreateFromMobileFiles,
   onSelectProject,
   onDeleteProject,
   onOpenCourseQr,
@@ -44,6 +59,54 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState('');
+  const [showMobileAddModal, setShowMobileAddModal] = useState(false);
+  const [mobileCourseName, setMobileCourseName] = useState('');
+  const [mobileImportProgress, setMobileImportProgress] = useState<{
+    done: number;
+    total: number;
+    file?: string;
+  } | null>(null);
+  const mobileDirInputRef = useRef<HTMLInputElement>(null);
+  const mobileFilesInputRef = useRef<HTMLInputElement>(null);
+
+  const runMobileImport = async (courseName: string, items: MobileImportedFileInput[]) => {
+    if (!onCreateFromMobileFiles || items.length === 0) return;
+    setError(null);
+    setMobileImportProgress({ done: 0, total: items.length });
+    try {
+      await onCreateFromMobileFiles(courseName, items, (done, total, file) => {
+        setMobileImportProgress({ done, total, file });
+      });
+      setShowMobileAddModal(false);
+      setMobileCourseName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMobileImportProgress(null);
+    }
+  };
+
+  const handleMobilePickFolder = async () => {
+    setError(null);
+    if (!hasNativeDirectoryPicker()) {
+      // Trigger synchronously inside the click gesture so mobile browsers never block the chooser
+      mobileDirInputRef.current?.click();
+      return;
+    }
+    try {
+      const res = await pickMobileDirectoryFiles();
+      if (!res) return;
+      if (res.files.length === 0) {
+        setError('That folder appears empty. Try picking another folder or individual files.');
+        return;
+      }
+      const title = mobileCourseName.trim() || res.folderName;
+      await runMobileImport(title, res.files);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleBrowse = async () => {
     setError(null);
@@ -113,11 +176,11 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
             aria-hidden="true"
             className="pointer-events-none absolute right-8 top-1/2 hidden h-[250px] w-[250px] -translate-y-1/2 lg:block"
           >
-            <div className="animate-orbit relative h-full w-full rounded-full border border-dashed border-[#4f7cff]/25">
+            <div className="relative h-full w-full rounded-full border border-dashed border-[#4f7cff]/25">
               <span className="absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full bg-[#6094ff] shadow-[0_0_14px_#4f7cff]" />
             </div>
             <div className="absolute inset-8 rounded-full border border-white/[0.08]" />
-            <div className="absolute inset-16 flex items-center justify-center rounded-full border border-white/[0.1] bg-[#16181f]/90 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-md">
+            <div className="absolute inset-16 flex items-center justify-center rounded-full border border-white/[0.1] bg-[#16181f] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
               <GraduationCap className="h-9 w-9 text-[#6094ff]" />
             </div>
           </div>
@@ -152,14 +215,14 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
               diagrams inline at crisp 100% scale.
             </p>
             <p className="text-xs leading-relaxed text-[#9ca3af] sm:hidden">
-              Scan a Course QR from Korsa desktop to download all PDFs, notes, flashcards &amp; roadmaps onto your phone for offline study.
+              Add a course folder directly from your phone or scan a Course QR from Korsa desktop for offline study.
             </p>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2.5 pt-1 sm:gap-3">
               <button
                 type="button"
                 onClick={handleBrowse}
-                disabled={isLoading}
+                disabled={isLoading || Boolean(mobileImportProgress)}
                 className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-4 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_16px_rgba(50,88,216,0.38)] transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
               >
                 {isDesktop ? <FolderPlus className="h-4 w-4" /> : <QrCode className="h-4 w-4" />}
@@ -168,9 +231,23 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
                     ? isLoading
                       ? 'Scanning & Indexing...'
                       : 'Browse Course Folder'
-                    : 'Scan Course QR from Laptop'}
+                    : 'Scan Course QR'}
                 </span>
               </button>
+              {!isDesktop && onCreateFromMobileFiles && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setShowMobileAddModal(true);
+                  }}
+                  disabled={isLoading || Boolean(mobileImportProgress)}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/[0.14] bg-white/[0.06] px-4 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition hover:border-[#4f7cff]/60 hover:bg-[#4f7cff]/15 active:scale-[0.98] disabled:opacity-50"
+                >
+                  <FolderPlus className="h-4 w-4 text-[#6094ff]" />
+                  <span>Add Folder / Files</span>
+                </button>
+              )}
               {isDesktop && onOpenPhoneSync && (
                 <button
                   type="button"
@@ -351,6 +428,126 @@ export const ProjectLauncher: React.FC<ProjectLauncherProps> = ({
           )}
         </div>
       </div>
+
+      {/* Hidden Mobile Folder & Multi-File Pickers */}
+      <input
+        ref={mobileDirInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+        onChange={(e) => {
+          const list = e.target.files;
+          if (!list || list.length === 0) return;
+          const normalized = normalizeWebkitFileList(list, true);
+          e.target.value = '';
+          const title = mobileCourseName.trim() || normalized.folderName;
+          void runMobileImport(title, normalized.files);
+        }}
+      />
+      <input
+        ref={mobileFilesInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const list = e.target.files;
+          if (!list || list.length === 0) return;
+          const normalized = normalizeWebkitFileList(list, false);
+          e.target.value = '';
+          const title = mobileCourseName.trim() || 'Mobile Course';
+          void runMobileImport(title, normalized.files);
+        }}
+      />
+
+      {/* Mobile Add Folder / Files Modal */}
+      {showMobileAddModal && !isDesktop && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-3 backdrop-blur-sm sm:items-center sm:p-4"
+          onClick={() => {
+            if (!mobileImportProgress) setShowMobileAddModal(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-white/[0.12] bg-[#121317] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="h-4 w-4 text-[#6094ff]" />
+                <h3 className="font-display text-sm font-semibold text-white">
+                  Add Course Folder from Phone
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(mobileImportProgress)}
+                onClick={() => setShowMobileAddModal(false)}
+                className="rounded-lg p-1 text-[#71717a] hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-2 text-xs leading-relaxed text-[#9ca3af]">
+              Import a folder of PDFs, handwritten images, or Markdown notes straight into offline Korsa storage.
+            </p>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[#a1a1aa]">
+                  Course / Folder Name (optional)
+                </label>
+                <Input
+                  value={mobileCourseName}
+                  disabled={Boolean(mobileImportProgress)}
+                  onChange={(e) => setMobileCourseName(e.target.value)}
+                  placeholder="e.g., CS303 Operating Systems"
+                />
+              </div>
+
+              {error && (
+                <div className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                  {error}
+                </div>
+              )}
+
+              {mobileImportProgress ? (
+                <div className="flex items-center gap-2.5 rounded-xl border border-[#4f7cff]/35 bg-[#4f7cff]/10 px-3.5 py-3 text-xs text-[#93c5fd]">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#6094ff]" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium">
+                      Importing &amp; indexing {mobileImportProgress.done} / {mobileImportProgress.total}…
+                    </p>
+                    {mobileImportProgress.file && (
+                      <p className="truncate text-[11px] text-[#7aa8ff]">{mobileImportProgress.file}</p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleMobilePickFolder()}
+                    className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-white/[0.16] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-3 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] transition hover:brightness-110 active:scale-[0.98]"
+                  >
+                    <FolderPlus className="h-4 w-4" />
+                    <span>Pick Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => mobileFilesInputRef.current?.click()}
+                    className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 text-xs font-medium text-white transition hover:border-[#4f7cff]/50 hover:bg-white/[0.09] active:scale-[0.98]"
+                  >
+                    <FileUp className="h-4 w-4 text-[#34d399]" />
+                    <span>Pick Files</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

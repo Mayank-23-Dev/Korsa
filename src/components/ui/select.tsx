@@ -23,7 +23,7 @@ interface SelectProps {
 /**
  * Accessible dark shadcn-style Select dropdown with Taskplus beveled glass surfaces.
  */
-export const Select: React.FC<SelectProps> = ({
+export const Select: React.FC<SelectProps> = React.memo(({
   value,
   onValueChange,
   options,
@@ -87,7 +87,7 @@ export const Select: React.FC<SelectProps> = ({
         <div
           role="listbox"
           className={cn(
-            'animate-scale-in absolute top-full z-50 mt-1.5 max-h-72 min-w-[248px] overflow-y-auto rounded-xl border border-white/[0.12] bg-[#16181f]/98 p-1.5 shadow-[0_16px_44px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-2xl',
+            'animate-scale-in absolute top-full z-50 mt-1.5 max-h-72 min-w-[248px] overflow-y-auto rounded-xl border border-white/[0.12] bg-[#16181f] p-1.5 shadow-[0_16px_44px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.08)]',
             align === 'right' ? 'right-0' : 'left-0',
           )}
         >
@@ -128,4 +128,5 @@ export const Select: React.FC<SelectProps> = ({
       )}
     </div>
   );
-};
+});
+Select.displayName = 'Select';

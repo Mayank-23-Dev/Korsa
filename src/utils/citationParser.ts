@@ -198,7 +198,7 @@ export function rehypeLiteralBr() {
   };
 }
 
-function convertDiagramTokens(input: string): string {
+export function convertDiagramTokens(input: string): string {
   return normalizeStudyMarkdown(
     input
       .replace(
@@ -224,6 +224,39 @@ function convertDiagramTokens(input: string): string {
   );
 }
 
+/**
+ * Prepares saved study note markdown for interactive preview:
+ * restores legacy `> **Diagram Reference:** ...` blockquotes, converts any raw
+ * `[[DIAGRAM|...]]` tokens into `study-ref://diagram?...` chips, strips stray
+ * `[[STANDARD_ANSWER]]` tags, and normalizes LaTeX math formatting.
+ */
+export function prepareNoteMarkdownForPreview(input: string): string {
+  const cleaned = input
+    .replace(/\[\[STANDARD_ANSWER\]\]\s*/gi, '\n### Standard Answer\n\n')
+    .replace(/\[\[\/STANDARD_ANSWER\]\]/gi, '\n')
+    .replace(
+      /^>\s*\*\*Diagram Reference:\*\*\s*(.+?)\s*\(`([^`]+)`(?:,\s*([^)]+))?\)\s*$/gim,
+      (_full, caption: string, file: string, loc?: string) => {
+        const cleanFile = file.trim();
+        const cleanLoc = (loc || '').trim();
+        const isLine = /^L\d+$/i.test(cleanLoc);
+        const numMatch = cleanLoc.match(/(\d+)/);
+        const numVal = numMatch ? Number(numMatch[1]) : 0;
+        const token: ParsedDiagramToken = {
+          file: cleanFile,
+          page: !isLine && numVal > 0 ? numVal : undefined,
+          line: isLine && numVal > 0 ? numVal : undefined,
+          figLabel: 'Figure',
+          caption: caption.trim() || cleanFile,
+        };
+        const url = encodeDiagramStudyUrl(token);
+        const label = `View Diagram: ${token.caption}${token.page ? ` (p. ${token.page})` : ''}`;
+        return `\n\n[${label}](${url})\n\n`;
+      },
+    );
+  return convertDiagramTokens(cleaned);
+}
+
 export function parseMentorContent(rawContent: string): ParsedMentorContent {
   let working = rawContent;
   let roadmap: StudyTopicNode[] | null = null;
@@ -246,36 +279,45 @@ export function parseMentorContent(rawContent: string): ParsedMentorContent {
       return '';
     });
 
-  // 1. Extract completed [[ROADMAP]] ... [[/ROADMAP]] (including optional outer code fences)
-  const roadmapMatch = working.match(
-    /(?:```[a-z]*\s*\n?)?\[\[ROADMAP\]\]\s*([\s\S]*?)\s*\[\[\/ROADMAP\]\](?:\s*```)?/i,
-  );
-  if (roadmapMatch) {
+  // 1. Extract ALL completed [[ROADMAP]] ... [[/ROADMAP]] blocks (including optional outer code fences)
+  const roadmapBlockRegex = /(?:```[a-z]*\s*\n?)?\[\[ROADMAP\]\]\s*([\s\S]*?)\s*\[\[\/ROADMAP\]\](?:\s*```)?/gi;
+  const collectedRoadmapNodes: StudyTopicNode[] = [];
+  working = working.replace(roadmapBlockRegex, (_full, inner: string) => {
     try {
-      const jsonText = roadmapMatch[1]
+      const jsonText = inner
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```$/, '')
+        .replace(/,\s*([}\]])/g, '$1')
         .trim();
       const parsed = JSON.parse(jsonText);
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.units) ? parsed.units : null;
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.units)
+          ? parsed.units
+          : Array.isArray(parsed?.roadmap)
+            ? parsed.roadmap
+            : null;
       if (arr && arr.length > 0) {
-        roadmap = normalizeTopicNodes(arr, 0);
-        roadmapStatus = 'ready';
+        const normalized = normalizeTopicNodes(arr, 0);
+        collectedRoadmapNodes.push(...normalized);
+        return `\n\n> [[ROADMAP_READY_${normalized.length}]]\n\n`;
       }
     } catch {
       // Ignore malformed JSON
     }
-    working = working.replace(
-      roadmapMatch[0],
-      roadmap ? `\n\n> [[ROADMAP_READY_${roadmap.length}]]\n\n` : '',
-    );
-  } else {
-    // Handle partial/unclosed [[ROADMAP]] during live streaming so raw JSON never leaks
-    const partialRoadmap = working.match(/(?:```[a-z]*\s*\n?)?\[\[ROADMAP\]\][\s\S]*$/i);
-    if (partialRoadmap) {
-      roadmapStatus = 'streaming';
-      working = working.replace(partialRoadmap[0], '\n\n> [[ROADMAP_STREAMING]]\n\n');
-    }
+    return '';
+  });
+
+  if (collectedRoadmapNodes.length > 0) {
+    roadmap = collectedRoadmapNodes;
+    roadmapStatus = 'ready';
+  }
+
+  // Handle partial/unclosed [[ROADMAP]] during live streaming so raw JSON never leaks
+  const partialRoadmap = working.match(/(?:```[a-z]*\s*\n?)?\[\[ROADMAP\]\][\s\S]*$/i);
+  if (partialRoadmap) {
+    if (roadmapStatus === 'none') roadmapStatus = 'streaming';
+    working = working.replace(partialRoadmap[0], '\n\n> [[ROADMAP_STREAMING]]\n\n');
   }
 
   // 2. Strip completed & partial [[FLASHCARDS]] blocks cleanly

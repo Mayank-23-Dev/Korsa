@@ -258,15 +258,18 @@ export const ConnectPhoneModal: React.FC<ConnectPhoneModalProps> = ({
 
   useEffect(() => {
     if (!scanning) return;
-    let rafId = 0;
+    let timerId = 0;
+    let stopped = false;
 
     const tick = () => {
+      if (stopped) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
       if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d');
+        const scale = Math.min(1, 480 / video.videoWidth);
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) {
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -283,11 +286,14 @@ export const ConnectPhoneModal: React.FC<ConnectPhoneModalProps> = ({
           }
         }
       }
-      rafId = requestAnimationFrame(tick);
+      timerId = window.setTimeout(tick, 120);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    timerId = window.setTimeout(tick, 120);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timerId);
+    };
   }, [scanning, stopCamera, redeemAndSync]);
 
   const handleManualConnect = async (e: React.FormEvent) => {
@@ -328,11 +334,11 @@ export const ConnectPhoneModal: React.FC<ConnectPhoneModalProps> = ({
 
   return (
     <div
-      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-md sm:p-5"
+      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="animate-scale-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317]/98 shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-2xl"
+        className="animate-scale-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317] shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex h-[54px] shrink-0 items-center justify-between border-b border-white/[0.07] bg-[#14161b] px-5">

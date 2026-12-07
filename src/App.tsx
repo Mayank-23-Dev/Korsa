@@ -24,10 +24,14 @@ import {
 import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
 import { parseKorsaQrInput } from '@/components/ConnectPhoneModal';
 import {
+  addMobileFilesToCourse,
+  createMobileCourseFromFiles,
+  createMobileEmptyFolder,
   getMobilePairConnection,
   saveMobileAiConfig,
   saveMobilePairConnection,
   syncCourseFromLaptop,
+  type MobileImportedFileInput,
 } from '@/lib/mobileVault';
 import type {
   AgyModelInfo,
@@ -67,7 +71,15 @@ import {
   type DoubtTarget,
 } from '@/components/DoubtChatOverlay';
 import { Particles } from '@/components/ui/background-particles';
-import { buildSocraticMentorPrompt } from '@/prompts/socraticMentorPrompt';
+import {
+  buildSocraticMentorPrompt,
+  detectAutoSyllabusNextStep,
+  detectSyllabusMapperContinuation,
+  extractSyllabusMappingProgress,
+} from '@/prompts/socraticMentorPrompt';
+
+const ROADMAP_AI_REQUEST_TEXT =
+  'Map all selected sources in my context into the complete exam-focused syllabus topic tree (ALL detected units in full depth) and study roadmap table all at once.';
 import { parseMentorContent, type ParsedDiagramToken } from '@/utils/citationParser';
 import {
   cloneTopicNodes,
@@ -212,6 +224,11 @@ export const App: React.FC = () => {
   const hydratedProjectIdRef = useRef<string | null>(null);
   hydratedProjectIdRef.current = hydratedProjectId;
   const openingProjectIdRef = useRef<string | null>(null);
+  const autoSyllabusMapThreadsRef = useRef<Map<string, { steps: number }>>(new Map());
+  const [pendingAutoSyllabusTurn, setPendingAutoSyllabusTurn] = useState<{
+    threadId: string;
+    text: 'NEXT' | 'ROADMAP';
+  } | null>(null);
   const sessionSaveTimerRef = useRef<number | null>(null);
   const latestSessionPayloadRef = useRef<{ projectId: string; payload: Parameters<NonNullable<Window['studyAPI']>['projects']['saveSession']>[1] } | null>(null);
 
@@ -238,16 +255,23 @@ export const App: React.FC = () => {
     [flashcards],
   );
 
-  // Flush any pending session changes on window close
+  // Flush any pending session changes on window close or mobile backgrounding
   useEffect(() => {
-    const onBeforeUnload = () => {
+    const flushNow = () => {
       const snap = latestSessionPayloadRef.current;
       if (snap && hydratedProjectIdRef.current === snap.projectId) {
         getStudyAPI().projects.saveSession(snap.projectId, snap.payload);
       }
     };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    const onVisibility = () => {
+      if (document.hidden) flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   // Global Ctrl+K shortcut for Command Search
@@ -271,8 +295,51 @@ export const App: React.FC = () => {
 
   const getSessionId = (projectId: string, threadId: string) => `proj-${projectId}-${threadId}`;
 
-  // Subscribe to background agy stream events
+  // Subscribe to background agy/Gemini/OpenAI stream events (batched via rAF to avoid mobile lag)
   useEffect(() => {
+    const pendingDeltas = new Map<string, string>();
+    const pendingConvIds = new Map<string, string>();
+    let flushTimer: number | null = null;
+
+    const flushPendingDeltas = () => {
+      flushTimer = null;
+      if (pendingDeltas.size === 0 && pendingConvIds.size === 0) return;
+      const deltaSnap = new Map(pendingDeltas);
+      const convSnap = new Map(pendingConvIds);
+      pendingDeltas.clear();
+      pendingConvIds.clear();
+
+      setThreads((prev) =>
+        prev.map((t) => {
+          const delta = deltaSnap.get(t.id);
+          const convId = convSnap.get(t.id);
+          if (!delta && !convId) return t;
+          let nextMsgs = t.messages;
+          if (delta && nextMsgs.length > 0) {
+            const lastIdx = nextMsgs.length - 1;
+            if (nextMsgs[lastIdx].role === 'assistant') {
+              nextMsgs = [...nextMsgs];
+              nextMsgs[lastIdx] = {
+                ...nextMsgs[lastIdx],
+                content: (nextMsgs[lastIdx].content || '') + delta,
+              };
+            }
+          }
+          return {
+            ...t,
+            ...(convId ? { conversationId: convId } : {}),
+            messages: nextMsgs,
+            updatedAt: new Date().toISOString(),
+          };
+        }),
+      );
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(flushPendingDeltas, 50);
+    };
+
     const unsubscribe = getStudyAPI().agy.onStreamEvent((payload: AgyStreamPayload) => {
       const proj = activeProjectRef.current;
       if (!proj) return;
@@ -281,42 +348,57 @@ export const App: React.FC = () => {
       const targetThreadId = payload.sessionId.slice(prefix.length);
 
       if (payload.conversationId) {
-        setThreads((prev) =>
-          prev.map((t) =>
-            t.id === targetThreadId ? { ...t, conversationId: payload.conversationId } : t,
-          ),
-        );
+        pendingConvIds.set(targetThreadId, payload.conversationId);
+        if (payload.event !== 'step_update') {
+          scheduleFlush();
+        }
       }
 
       if (payload.event === 'step_update') {
-        setThreads((prev) =>
-          prev.map((t) => {
-            if (t.id !== targetThreadId) return t;
-            const nextMsgs = [...t.messages];
-            const lastIdx = nextMsgs.length - 1;
-            if (lastIdx < 0 || nextMsgs[lastIdx].role !== 'assistant') return t;
-            const target = { ...nextMsgs[lastIdx] };
+        const isText = payload.stepType === 'agent_response' || payload.stepType === 'TEXT';
+        const isTool = payload.stepType === 'tool' || payload.stepType === 'TOOL_CALL';
 
-            if (payload.stepType === 'agent_response' && payload.textDelta) {
-              target.content = (target.content || '') + payload.textDelta;
-            } else if (payload.stepType === 'tool' && payload.toolName) {
+        if (isText && payload.textDelta) {
+          pendingDeltas.set(targetThreadId, (pendingDeltas.get(targetThreadId) || '') + payload.textDelta);
+          scheduleFlush();
+        } else if (isTool && payload.toolName) {
+          if (flushTimer !== null) {
+            window.clearTimeout(flushTimer);
+          }
+          flushPendingDeltas();
+          setThreads((prev) =>
+            prev.map((t) => {
+              if (t.id !== targetThreadId) return t;
+              const nextMsgs = [...t.messages];
+              const lastIdx = nextMsgs.length - 1;
+              if (lastIdx < 0 || nextMsgs[lastIdx].role !== 'assistant') return t;
+              const target = { ...nextMsgs[lastIdx] };
               const tools = [...(target.tools ?? [])];
               const existingIdx = tools.findIndex((x) => x.stepIndex === payload.stepIndex);
               const item = {
                 stepIndex: payload.stepIndex ?? tools.length,
-                toolName: payload.toolName,
+                toolName: payload.toolName!,
                 state: payload.state ?? 'ACTIVE',
                 summary: payload.toolSummary ?? '',
               };
               if (existingIdx >= 0) tools[existingIdx] = item;
               else tools.push(item);
               target.tools = tools;
-            }
-            nextMsgs[lastIdx] = target;
-            return { ...t, messages: nextMsgs, updatedAt: new Date().toISOString() };
-          }),
-        );
+              nextMsgs[lastIdx] = target;
+              return { ...t, messages: nextMsgs, updatedAt: new Date().toISOString() };
+            }),
+          );
+        }
       } else if (payload.event === 'result') {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        const bufferedDelta = pendingDeltas.get(targetThreadId) || '';
+        pendingDeltas.delete(targetThreadId);
+        const bufferedConvId = pendingConvIds.get(targetThreadId);
+        pendingConvIds.delete(targetThreadId);
+
         if (targetThreadId === activeThreadIdRef.current) {
           setIsStreaming(false);
         }
@@ -325,7 +407,7 @@ export const App: React.FC = () => {
         const existingLastMsg = currentTargetThread?.messages[currentTargetThread.messages.length - 1];
         const resolvedFinalText = payload.response?.trim()
           ? payload.response
-          : existingLastMsg?.content ?? '';
+          : (existingLastMsg?.content ?? '') + bufferedDelta;
         const parsedResult = parseMentorContent(resolvedFinalText);
 
         if (parsedResult.roadmap && activeProjectRef.current) {
@@ -385,6 +467,9 @@ export const App: React.FC = () => {
           setFlashcards((fcPrev) => [...generatedCards, ...fcPrev]);
         }
 
+        const isFailureStatus =
+          Boolean(payload.status) && payload.status!.toUpperCase() !== 'SUCCESS';
+
         setThreads((prev) =>
           prev.map((t) => {
             if (t.id !== targetThreadId) return t;
@@ -394,7 +479,7 @@ export const App: React.FC = () => {
 
             const finalText = payload.response?.trim()
               ? payload.response
-              : nextMsgs[lastIdx].content;
+              : (nextMsgs[lastIdx].content || '') + bufferedDelta;
             const parsed = parseMentorContent(finalText);
             const nextThreadRoadmap =
               parsed.roadmap && !t.isGlobal
@@ -405,21 +490,48 @@ export const App: React.FC = () => {
               ...nextMsgs[lastIdx],
               content: finalText,
               streaming: false,
-              error:
-                payload.status && payload.status !== 'SUCCESS'
-                  ? payload.error || payload.status
-                  : undefined,
+              error: isFailureStatus ? payload.error || payload.status : undefined,
               usage: payload.usage,
             };
             return {
               ...t,
+              ...(bufferedConvId ? { conversationId: bufferedConvId } : {}),
               roadmap: nextThreadRoadmap,
               messages: nextMsgs,
               updatedAt: new Date().toISOString(),
             };
           }),
         );
+
+        const autoState = autoSyllabusMapThreadsRef.current.get(targetThreadId);
+        if (autoState) {
+          if (isFailureStatus || !resolvedFinalText.trim()) {
+            autoSyllabusMapThreadsRef.current.delete(targetThreadId);
+          } else {
+            const msgsForDetect = [
+              ...(currentTargetThread?.messages ?? []).slice(0, -1),
+              { role: 'assistant', content: resolvedFinalText },
+            ];
+            const nextCmd = detectAutoSyllabusNextStep(resolvedFinalText, msgsForDetect);
+            if (nextCmd && autoState.steps < 15) {
+              autoState.steps += 1;
+              setPendingAutoSyllabusTurn({ threadId: targetThreadId, text: nextCmd });
+            } else {
+              autoSyllabusMapThreadsRef.current.delete(targetThreadId);
+            }
+          }
+        }
       } else if (payload.event === 'error') {
+        autoSyllabusMapThreadsRef.current.delete(targetThreadId);
+        setPendingAutoSyllabusTurn((prev) => (prev?.threadId === targetThreadId ? null : prev));
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        const bufferedDelta = pendingDeltas.get(targetThreadId) || '';
+        pendingDeltas.delete(targetThreadId);
+        pendingConvIds.delete(targetThreadId);
+
         if (targetThreadId === activeThreadIdRef.current) {
           setIsStreaming(false);
         }
@@ -431,8 +543,9 @@ export const App: React.FC = () => {
             if (lastIdx >= 0 && nextMsgs[lastIdx].role === 'assistant') {
               nextMsgs[lastIdx] = {
                 ...nextMsgs[lastIdx],
+                content: (nextMsgs[lastIdx].content || '') + bufferedDelta,
                 streaming: false,
-                error: payload.error || 'Background agy process error',
+                error: payload.error || 'Background AI stream error',
               };
             }
             return { ...t, messages: nextMsgs };
@@ -441,7 +554,10 @@ export const App: React.FC = () => {
       }
     });
 
-    return unsubscribe;
+    return () => {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+      unsubscribe();
+    };
   }, []);
 
   // Persist complete project session state ONLY after session hydration has completed (prevents wiping on open!)
@@ -475,14 +591,19 @@ export const App: React.FC = () => {
     }
 
     if (!isStreaming) {
-      getStudyAPI().projects.saveSession(activeProject.id, payload);
+      sessionSaveTimerRef.current = window.setTimeout(() => {
+        sessionSaveTimerRef.current = null;
+        if (hydratedProjectIdRef.current === activeProject.id) {
+          getStudyAPI().projects.saveSession(activeProject.id, payload);
+        }
+      }, 650);
     } else {
       sessionSaveTimerRef.current = window.setTimeout(() => {
         sessionSaveTimerRef.current = null;
         if (hydratedProjectIdRef.current === activeProject.id) {
           getStudyAPI().projects.saveSession(activeProject.id, payload);
         }
-      }, 350);
+      }, 2500);
     }
 
     return () => {
@@ -515,6 +636,8 @@ export const App: React.FC = () => {
   const openProjectWorkspace = useCallback(async (project: StudyProject) => {
         if (openingProjectIdRef.current === project.id) return;
     openingProjectIdRef.current = project.id;
+    autoSyllabusMapThreadsRef.current.clear();
+    setPendingAutoSyllabusTurn(null);
     setHydratedProjectId(null);
     hydratedProjectIdRef.current = null;
     setIsLauncherBusy(true);
@@ -699,7 +822,10 @@ export const App: React.FC = () => {
             if (!conn) return;
             for (const u of conn.urls) {
               try {
-                const ping = await fetch(`${u}/api/ping`);
+                const ac = new AbortController();
+                const timer = window.setTimeout(() => ac.abort(), 1200);
+                const ping = await fetch(`${u}/api/ping`, { signal: ac.signal });
+                window.clearTimeout(timer);
                 if (ping.ok) {
                   await syncCourseFromLaptop({ ...conn, activeUrl: u }, list[0].id);
                   setProjects(await api.projects.list());
@@ -752,7 +878,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleCreateFromDirectory = async (dirPath: string) => {
-        setIsLauncherBusy(true);
+    setIsLauncherBusy(true);
     try {
       const proj = await getStudyAPI().projects.createOrOpen(dirPath);
       const updatedList = await getStudyAPI().projects.list();
@@ -761,6 +887,42 @@ export const App: React.FC = () => {
     } finally {
       setIsLauncherBusy(false);
     }
+  };
+
+  const handleCreateFromMobileFiles = async (
+    courseName: string,
+    items: MobileImportedFileInput[],
+    onProgress?: (done: number, total: number, currentFile?: string) => void,
+  ) => {
+    setIsLauncherBusy(true);
+    try {
+      const proj = await createMobileCourseFromFiles(courseName, items, onProgress);
+      const updatedList = await getStudyAPI().projects.list();
+      setProjects(updatedList);
+      await openProjectWorkspace(proj);
+    } finally {
+      setIsLauncherBusy(false);
+    }
+  };
+
+  const handleAddMobileFiles = async (
+    items: MobileImportedFileInput[],
+    folderPrefix?: string,
+    onProgress?: (done: number, total: number, currentFile?: string) => void,
+  ) => {
+    if (!activeProject) return;
+    const res = await addMobileFilesToCourse(activeProject.id, items, folderPrefix, onProgress);
+    setActiveProject(res.project);
+    setTree(res.tree);
+    setSourceIndex(res.sourceIndex);
+    setSelectedPaths(res.project.selectedPaths);
+    setProjects(await getStudyAPI().projects.list());
+  };
+
+  const handleCreateMobileFolder = async (folderPath: string) => {
+    if (!activeProject) return;
+    const nextTree = await createMobileEmptyFolder(activeProject.id, folderPath);
+    setTree(nextTree);
   };
 
   const handleDeleteProject = async (projectId: string) => {
@@ -1149,28 +1311,55 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSendMessage = useCallback(
-    async (userText: string, overrideThread?: ChatThread, options?: { mentorModeOverride?: MentorMode; focusNode?: StudyTopicNode }) => {
+    async (
+      userText: string,
+      overrideThread?: ChatThread,
+      options?: {
+        mentorModeOverride?: MentorMode;
+        focusNode?: StudyTopicNode;
+        syllabusMapper?: boolean;
+        autoContinueSyllabus?: boolean;
+        exhaustiveStandardAnswer?: boolean;
+      },
+    ) => {
       if (!activeProject || isStreaming) return;
       const targetThread = overrideThread ?? activeThread;
       if (!targetThread) return;
 
+      if (options?.syllabusMapper) {
+        autoSyllabusMapThreadsRef.current.set(targetThread.id, { steps: 0 });
+      } else if (!options?.autoContinueSyllabus) {
+        autoSyllabusMapThreadsRef.current.delete(targetThread.id);
+      }
+
       const effectiveMentorMode = options?.mentorModeOverride ?? mentorMode;
       const effectiveTopic = options?.focusNode ?? activeTopic;
+      const syllabusMapperPhase = options?.syllabusMapper
+        ? 'initial'
+        : !options?.focusNode
+          ? detectSyllabusMapperContinuation(targetThread.messages, userText)
+          : undefined;
+      const syllabusProgress =
+        syllabusMapperPhase === 'next-unit' || syllabusMapperPhase === 'roadmap'
+          ? extractSyllabusMappingProgress(targetThread.messages)
+          : undefined;
       const activeMapForPrompt =
         overrideThread?.roadmap && overrideThread.roadmap.length > 0
           ? overrideThread.roadmap
           : displayedRoadmap;
 
       // Auto-mark learning node (+ all ancestors) Active while chatting, or mark current leaf topic Derived when user says "done"
-      if (effectiveTopic && effectiveTopic.status === 'pending') {
-        applyRoadmapStatusUpdate(effectiveTopic.id, 'in_progress');
-      }
-      if (
-        /^\s*(?:done|finished|completed|next(?:\s+topic)?|done with last one)\b/i.test(userText) &&
-        effectiveTopic &&
-        (!effectiveTopic.children || effectiveTopic.children.length === 0)
-      ) {
-        applyRoadmapStatusUpdate(effectiveTopic.id, 'derived');
+      if (!syllabusMapperPhase) {
+        if (effectiveTopic && effectiveTopic.status === 'pending') {
+          applyRoadmapStatusUpdate(effectiveTopic.id, 'in_progress');
+        }
+        if (
+          /^\s*(?:done|finished|completed|next(?:\s+topic)?|done with last one)\b/i.test(userText) &&
+          effectiveTopic &&
+          (!effectiveTopic.children || effectiveTopic.children.length === 0)
+        ) {
+          applyRoadmapStatusUpdate(effectiveTopic.id, 'derived');
+        }
       }
 
       const isSyntheticId = Boolean(
@@ -1181,7 +1370,7 @@ export const App: React.FC = () => {
       // When resuming an existing chat whose previous conversationId came from another engine,
       // give the active engine a concise recent recap so context continues cleanly.
       let recapNote = '';
-      if (!validConvId && targetThread.messages.length > 0) {
+      if (!validConvId && !syllabusMapperPhase && targetThread.messages.length > 0) {
         const recent = targetThread.messages
           .filter((m) => !m.error && m.content.trim())
           .slice(-4)
@@ -1193,7 +1382,7 @@ export const App: React.FC = () => {
       }
 
       const focusNote =
-        focusedRefs.length > 0
+        !options?.syllabusMapper && focusedRefs.length > 0
           ? `[Focused Source(s): ${focusedRefs.map((r) => r.relPath).join(', ')}]\n`
           : '';
       const combinedUserText = `${focusNote}${userText}`;
@@ -1209,13 +1398,16 @@ export const App: React.FC = () => {
         mentorMode: effectiveMentorMode,
         studyMode,
         pyqMarks,
-        activeTopic: effectiveTopic,
+        activeTopic: syllabusMapperPhase ? null : effectiveTopic,
         roadmap: activeMapForPrompt,
         threadTitle: targetThread.title,
         focusedRelPaths: focusedRefs.map((r) => r.relPath),
         hasConversationId: Boolean(validConvId),
         hasRoadmapAlready,
         tokenSaver,
+        syllabusMapperPhase,
+        syllabusProgress,
+        exhaustiveStandardAnswer: options?.exhaustiveStandardAnswer,
         userMessage: `${recapNote}${combinedUserText}`,
         isFirstTurn,
       });
@@ -1251,7 +1443,9 @@ export const App: React.FC = () => {
                 ...t,
                 title:
                   !t.isGlobal && isFirstTurn && /^Chat \d+$|^Study \d+$/.test(t.title)
-                    ? userText.slice(0, 28)
+                    ? options?.syllabusMapper
+                      ? 'Syllabus Roadmap'
+                      : userText.slice(0, 28)
                     : t.title,
                 messages: [...t.messages, userMsg, assistantPlaceholder],
                 updatedAt: new Date().toISOString(),
@@ -1335,8 +1529,26 @@ export const App: React.FC = () => {
     ],
   );
 
+  // Auto-advance through all detected syllabus units -> final ROADMAP when triggered via the Roadmap AI button
+  useEffect(() => {
+    if (!pendingAutoSyllabusTurn || isStreaming) return;
+    const target = threads.find((t) => t.id === pendingAutoSyllabusTurn.threadId);
+    if (!target) {
+      setPendingAutoSyllabusTurn(null);
+      return;
+    }
+    const lastMsg = target.messages[target.messages.length - 1];
+    if (lastMsg?.streaming) return;
+
+    const { text } = pendingAutoSyllabusTurn;
+    setPendingAutoSyllabusTurn(null);
+    void handleSendMessage(text, target, { autoContinueSyllabus: true });
+  }, [pendingAutoSyllabusTurn, isStreaming, threads, handleSendMessage]);
+
   const handleStopStreaming = async () => {
     if (!activeProject || !activeThread) return;
+    autoSyllabusMapThreadsRef.current.delete(activeThread.id);
+    setPendingAutoSyllabusTurn((prev) => (prev?.threadId === activeThread.id ? null : prev));
     await getStudyAPI().agy.stopSession(getSessionId(activeProject.id, activeThread.id));
     setIsStreaming(false);
     setThreads((prev) =>
@@ -1520,8 +1732,17 @@ export const App: React.FC = () => {
 
   const formatSubtreeList = (node: StudyTopicNode): string => {
     if (!node.children || node.children.length === 0) return '';
-    const items = node.children.map((c) => c.title).join(', ');
-    return ` (covering roadmap sub-sections: ${items})`;
+    const allDescendants: string[] = [];
+    const walk = (children: StudyTopicNode[]) => {
+      for (const c of children) {
+        allDescendants.push(c.title);
+        if (c.children && c.children.length > 0) walk(c.children);
+      }
+    };
+    walk(node.children);
+    const preview = allDescendants.slice(0, 12).join(', ');
+    const extra = allDescendants.length > 12 ? `, ... (+${allDescendants.length - 12} more nested items)` : '';
+    return ` (covering all ${allDescendants.length} nested sub-sections: ${preview}${extra})`;
   };
 
   const handleSelectTopic = (node: StudyTopicNode) => {
@@ -1566,7 +1787,7 @@ export const App: React.FC = () => {
     if (isStreaming) return;
 
     const subNote = formatSubtreeList(node);
-    const prompt = `Give me the complete verified exam-ready [[STANDARD_ANSWER]] strictly following our Roadmap for the ${node.level} "${node.title}"${subNote}. Emit [[ROADMAP_ACTIVE|${node.title}]], include key definitions, structured headings, formulas/numericals in clean display math, and relevant [[DIAGRAM|...]] tags.`;
+    const prompt = `Give me the complete, exhaustive verified exam-ready [[STANDARD_ANSWER]] strictly following our Roadmap and grounded in my selected sources for the ${node.level} "${node.title}"${subNote}. Cover EVERY nested topic, subtopic, and sub-subtopic inside it in full detail without skipping or summarizing any section, no matter how long it gets. Emit [[ROADMAP_ACTIVE|${node.title}]], include key definitions, detailed explanations, formulas/derivations/numericals in clean display math, comparisons/algorithms, and relevant [[DIAGRAM|...]] tags.`;
 
     const existingThread = threads.find((t) => t.topicId === node.id);
     if (existingThread && existingThread.id !== activeThread?.id) {
@@ -1574,6 +1795,7 @@ export const App: React.FC = () => {
       void handleSendMessage(prompt, existingThread, {
         mentorModeOverride: 'guided-auto-standard',
         focusNode: node,
+        exhaustiveStandardAnswer: true,
       });
       return;
     }
@@ -1583,6 +1805,7 @@ export const App: React.FC = () => {
       void handleSendMessage(prompt, activeThread, {
         mentorModeOverride: 'guided-auto-standard',
         focusNode: node,
+        exhaustiveStandardAnswer: true,
       });
       return;
     }
@@ -1591,6 +1814,7 @@ export const App: React.FC = () => {
     void handleSendMessage(prompt, th, {
       mentorModeOverride: 'guided-auto-standard',
       focusNode: node,
+      exhaustiveStandardAnswer: true,
     });
   };
 
@@ -1750,8 +1974,11 @@ export const App: React.FC = () => {
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
-    const onMove = (ev: MouseEvent) => {
-      const dx = ev.clientX - startX;
+    let pendingDx = 0;
+    let rafId = 0;
+    const applyResize = () => {
+      rafId = 0;
+      const dx = pendingDx;
       if (side === 'left') {
         setLeftSidebarWidth(Math.min(520, Math.max(210, startW + dx)));
       } else if (side === 'right') {
@@ -1761,9 +1988,20 @@ export const App: React.FC = () => {
       }
     };
 
+    const onMove = (ev: MouseEvent) => {
+      pendingDx = ev.clientX - startX;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(applyResize);
+      }
+    };
+
     const onUp = (ev: MouseEvent) => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevSelect;
       setResizingPanel(null);
@@ -1777,7 +2015,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="relative flex h-[100dvh] flex-row overflow-hidden bg-[#0a0b0e] bg-[radial-gradient(ellipse_at_top,rgba(30,63,216,0.10),transparent_58%)] text-stone-100">
-      <Particles quantity={120} staticity={42} ease={40} size={0.55} />
+      {!isMobileViewport && <Particles quantity={120} staticity={42} ease={40} size={0.55} />}
 
       {/* Desktop Left Sidebar spans full height (Taskplus-style) */}
       {!isMobileViewport && activeProject && showLeftSidebar && (
@@ -1837,9 +2075,9 @@ export const App: React.FC = () => {
       {/* Right Column: Top Frameless Breadcrumb Bar + Workspace / Launcher */}
       <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top Bar */}
-        <div className="titlebar-drag relative z-20 flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.07] bg-[#121317]/95 pl-2.5 pr-2 backdrop-blur-xl sm:gap-2.5 sm:pl-4 sm:pr-3">
-          <div className="titlebar-no-drag flex min-w-0 items-center gap-1.5 sm:gap-2.5">
-            {((!activeProject && !showLeftSidebar) || (!activeProject) || (!isMobileViewport && !showLeftSidebar)) && (
+        <div className="titlebar-drag relative z-20 flex h-[52px] shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-white/[0.07] bg-[#121317] pl-2.5 pr-2 sm:pl-4 sm:pr-3">
+          <div className="titlebar-no-drag flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
+            {(!activeProject || (!isMobileViewport && !showLeftSidebar)) && (
               <div className="flex shrink-0 items-center gap-2 pr-1">
                 <img src="./logo.png" alt="Korsa" className="h-6 w-6 shrink-0 rounded-md" />
                 <span className="font-display text-[14px] font-semibold tracking-tight text-white">
@@ -1849,17 +2087,18 @@ export const App: React.FC = () => {
             )}
 
             {activeProject && (
-              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+              <div className="flex min-w-0 shrink items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={handleBackToProjects}
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-transparent px-2 text-xs font-medium text-[#9ca3af] transition-all hover:border-white/[0.1] hover:bg-white/[0.05] hover:text-white active:scale-[0.97] sm:px-2.5"
+                  title="Back to Course Workspaces"
                 >
-                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden sm:inline">Projects</span>
                 </button>
-                <span className="hidden text-xs text-stone-600 sm:inline">/</span>
-                <div className="flex min-w-0 items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 py-1">
+                <span className="hidden shrink-0 text-xs text-stone-600 sm:inline">/</span>
+                <div className="flex min-w-[84px] max-w-[155px] shrink items-center gap-1.5 overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 sm:max-w-[200px] lg:max-w-[240px]">
                   <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4 shrink-0" aria-hidden="true">
                     <path
                       d="M3 6.75C3 5.507 4.007 4.5 5.25 4.5H9.172C9.769 4.5 10.341 4.737 10.763 5.159L11.841 6.237C12.263 6.659 12.835 6.896 13.432 6.896H18.75C19.993 6.896 21 7.903 21 9.146V17.25C21 18.493 19.993 19.5 18.75 19.5H5.25C4.007 19.5 3 18.493 3 17.25V6.75Z"
@@ -1868,80 +2107,85 @@ export const App: React.FC = () => {
                     <rect x="3" y="8.2" width="18" height="11.3" rx="2.4" fill="#4f7cff" />
                   </svg>
                   <span
-                    className="max-w-[118px] truncate font-display text-[13px] font-semibold tracking-tight text-white sm:max-w-[260px]"
+                    className="min-w-0 truncate font-display text-[13px] font-semibold tracking-tight text-white"
                     title={activeProject.name}
                   >
                     {activeProject.name}
                   </span>
                 </div>
+                <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-white/[0.08] sm:inline-block" />
               </div>
             )}
 
-            {isElectronDesktop() && (
+            <div className="no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto">
+              {isElectronDesktop() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    logClick('open_data_dir');
+                    getStudyAPI().projects.openDataDir();
+                  }}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
+                  title="Open saved study data & click activity logs folder"
+                >
+                  <Database className="h-3.5 w-3.5 shrink-0 text-[#6094ff]" />
+                  <span className={activeProject ? 'hidden 2xl:inline' : 'hidden xl:inline'}>Saved Data</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
-                  logClick('open_data_dir');
-                  getStudyAPI().projects.openDataDir();
+                  setQrTargetProject(activeProject);
+                  setShowConnectPhone(true);
                 }}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
-                title="Open saved study data & click activity logs folder"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-[#4f7cff]/50 hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
+                title={isElectronDesktop() ? 'Connect Android Phone via QR' : 'Scan QR / Offline Sync'}
               >
-                <Database className="h-3.5 w-3.5 text-[#6094ff]" />
-                <span className="hidden xl:inline">Saved Data</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setQrTargetProject(activeProject);
-                setShowConnectPhone(true);
-              }}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-[#4f7cff]/50 hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
-              title={isElectronDesktop() ? 'Connect Android Phone via QR' : 'Scan QR / Offline Sync'}
-            >
-              {isElectronDesktop() ? (
-                <QrCode className="h-3.5 w-3.5 text-[#6094ff]" />
-              ) : (
-                <Smartphone className="h-3.5 w-3.5 text-[#34d399]" />
-              )}
-              <span className="hidden md:inline">{isElectronDesktop() ? 'Phone QR' : 'Sync'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowAiSettings(true)}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
-              title="AI Engine & API Keys (agy CLI / Gemini API / Groq / Ollama)"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-[#6094ff]" />
-              <span className="hidden xl:inline">AI Keys</span>
-            </button>
-
-            {isElectronDesktop() && (
-              <button
-                type="button"
-                onClick={() => setShowCliAccount(true)}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
-                title="View agy CLI account, switch account, or logout"
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    cliStatus?.signedIn
-                      ? 'bg-[#34d399] shadow-[0_0_8px_rgba(52,211,153,0.6)]'
-                      : 'bg-[#fbbf24]'
-                  }`}
-                />
-                <Terminal className="h-3.5 w-3.5 text-[#8b94a5]" />
-                <span className="hidden max-w-[125px] truncate lg:inline">
-                  {cliStatus?.accountLabel || (cliStatus?.signedIn ? 'agy CLI' : 'CLI Sign In')}
+                {isElectronDesktop() ? (
+                  <QrCode className="h-3.5 w-3.5 shrink-0 text-[#6094ff]" />
+                ) : (
+                  <Smartphone className="h-3.5 w-3.5 shrink-0 text-[#34d399]" />
+                )}
+                <span className={activeProject ? 'hidden 2xl:inline' : 'hidden md:inline'}>
+                  {isElectronDesktop() ? 'Phone QR' : 'Sync'}
                 </span>
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={() => setShowAiSettings(true)}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#9ca3af] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white active:scale-[0.97]"
+                title="AI Engine & API Keys (agy CLI / Gemini API / Groq / Ollama)"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[#6094ff]" />
+                <span className={activeProject ? 'hidden 2xl:inline' : 'hidden xl:inline'}>AI Keys</span>
+              </button>
+
+              {isElectronDesktop() && (
+                <button
+                  type="button"
+                  onClick={() => setShowCliAccount(true)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97]"
+                  title="View agy CLI account, switch account, or logout"
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      cliStatus?.signedIn
+                        ? 'bg-[#34d399] shadow-[0_0_8px_rgba(52,211,153,0.6)]'
+                        : 'bg-[#fbbf24]'
+                    }`}
+                  />
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-[#8b94a5]" />
+                  <span className="hidden max-w-[105px] truncate xl:inline">
+                    {cliStatus?.accountLabel || (cliStatus?.signedIn ? 'agy CLI' : 'CLI Sign In')}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="titlebar-no-drag flex shrink-0 items-center gap-2">
+          <div className="titlebar-no-drag flex shrink-0 items-center gap-1.5 sm:gap-2">
             {activeProject && (
               <>
                 <button
@@ -1955,27 +2199,9 @@ export const App: React.FC = () => {
                 >
                   <Search className="h-3.5 w-3.5 text-[#6094ff]" />
                   <span className="hidden md:inline">Search</span>
-                  <span className="hidden rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-sans text-[10px] text-[#9ca3af] lg:inline">
+                  <span className="hidden rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-sans text-[10px] text-[#9ca3af] 2xl:inline">
                     Ctrl+K
                   </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    logClick('open_flashcards');
-                    setShowFlashcards(true);
-                  }}
-                  className="hidden h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-stone-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] transition-all hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white active:scale-[0.97] md:inline-flex"
-                  title="Open Spaced-Repetition Flashcard Deck"
-                >
-                  <Layers className="h-3.5 w-3.5 text-[#34d399]" />
-                  <span>Cards</span>
-                  {dueCardCount > 0 && (
-                    <span className="rounded-md bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-[#34d399]">
-                      {dueCardCount}
-                    </span>
-                  )}
                 </button>
 
                 <button
@@ -2069,6 +2295,7 @@ export const App: React.FC = () => {
             projects={projects}
             isLoading={isLauncherBusy}
             onCreateFromDirectory={handleCreateFromDirectory}
+            onCreateFromMobileFiles={handleCreateFromMobileFiles}
             onSelectProject={openProjectWorkspace}
             onDeleteProject={handleDeleteProject}
             onOpenCourseQr={(proj) => {
@@ -2123,6 +2350,8 @@ export const App: React.FC = () => {
               onRestoreExcludedPath={handleRestoreExcludedPath}
               onRestoreAllExcluded={handleRestoreAllExcluded}
               onAddExternalPaths={handleAddExternalPaths}
+              onAddMobileFiles={handleAddMobileFiles}
+              onCreateMobileFolder={handleCreateMobileFolder}
               onVirtualDrop={handleVirtualDrop}
               onResetVirtualLayout={handleResetVirtualLayout}
             />
@@ -2133,18 +2362,10 @@ export const App: React.FC = () => {
               isGlobalThread={Boolean(activeThread?.isGlobal)}
               roadmapScope={effectiveScope}
               hasGlobalRoadmap={globalRoadmap.length > 0}
-              sourceIndex={sourceIndex}
-              selectedPaths={selectedPaths}
-              excludedPaths={excludedPaths}
               expandedTopicIds={expandedTopicIds}
-              dismissedTitles={dismissedSuggestions}
               onChangeExpandedTopicIds={(ids) => {
                 setExpandedTopicIds(ids);
                 logClick('toggle_roadmap_topics', { expandedCount: ids.length });
-              }}
-              onChangeDismissedTitles={(titles) => {
-                setDismissedSuggestions(titles);
-                logClick('dismiss_topic_suggestion', { count: titles.length });
               }}
               onChangeRoadmapScope={handleChangeRoadmapScope}
               onSyncFromGlobal={handleSyncThreadFromGlobal}
@@ -2157,9 +2378,7 @@ export const App: React.FC = () => {
               onUpdateRoadmap={handleUpdateRoadmap}
               onRequestBreakdown={() => {
                 setMobileTab('chat');
-                handleSendMessage(
-                  'Inspect my active selected sources and emit a structured [[ROADMAP]] breaking them down into Units -> Topics -> Sub-topics -> Sub-sub-topics, then ask which one I want to tackle first.',
-                );
+                handleSendMessage(ROADMAP_AI_REQUEST_TEXT, undefined, { syllabusMapper: true });
               }}
             />
           ) : (
@@ -2267,18 +2486,10 @@ export const App: React.FC = () => {
                 isGlobalThread={Boolean(activeThread?.isGlobal)}
                 roadmapScope={effectiveScope}
                 hasGlobalRoadmap={globalRoadmap.length > 0}
-                sourceIndex={sourceIndex}
-                selectedPaths={selectedPaths}
-                excludedPaths={excludedPaths}
                 expandedTopicIds={expandedTopicIds}
-                dismissedTitles={dismissedSuggestions}
                 onChangeExpandedTopicIds={(ids) => {
                   setExpandedTopicIds(ids);
                   logClick('toggle_roadmap_topics', { expandedCount: ids.length });
-                }}
-                onChangeDismissedTitles={(titles) => {
-                  setDismissedSuggestions(titles);
-                  logClick('dismiss_topic_suggestion', { count: titles.length });
                 }}
                 onChangeRoadmapScope={handleChangeRoadmapScope}
                 onSyncFromGlobal={handleSyncThreadFromGlobal}
@@ -2287,20 +2498,18 @@ export const App: React.FC = () => {
                 onCycleStatus={handleCycleStatus}
                 onUpdateRoadmap={handleUpdateRoadmap}
                 onRequestBreakdown={() =>
-                  handleSendMessage(
-                    'Inspect my active selected sources and emit a structured [[ROADMAP]] breaking them down into Units -> Topics -> Sub-topics -> Sub-sub-topics, then ask which one I want to tackle first.',
-                  )
+                  handleSendMessage(ROADMAP_AI_REQUEST_TEXT, undefined, { syllabusMapper: true })
                 }
               />
             </>
           )}
           </div>
           {isMobileViewport && (
-            <nav className="flex h-14 shrink-0 items-center justify-around border-t border-white/[0.08] bg-[#121317]/98 px-1 backdrop-blur-xl md:hidden">
+            <nav className="flex h-12 shrink-0 items-center justify-around border-t border-white/[0.08] bg-[#121317] px-1 md:hidden">
               <button
                 type="button"
                 onClick={() => setMobileTab('chat')}
-                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium transition ${
                   mobileTab === 'chat' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
                 }`}
               >
@@ -2310,7 +2519,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setMobileTab('sources')}
-                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium transition ${
                   mobileTab === 'sources' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
                 }`}
               >
@@ -2320,7 +2529,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setMobileTab('roadmap')}
-                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium transition ${
+                className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium transition ${
                   mobileTab === 'roadmap' ? 'text-[#7aa8ff]' : 'text-[#71717a]'
                 }`}
               >
@@ -2330,7 +2539,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowNotes(true)}
-                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium text-[#71717a] transition active:text-[#fbbf24]"
+                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium text-[#71717a] transition active:text-[#fbbf24]"
               >
                 <NotebookPen className="h-4 w-4 text-[#fbbf24]" />
                 <span>Notes{notes.length > 0 ? ` (${notes.length})` : ''}</span>
@@ -2338,7 +2547,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowFlashcards(true)}
-                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10.5px] font-medium text-[#71717a] transition active:text-[#34d399]"
+                className="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium text-[#71717a] transition active:text-[#34d399]"
               >
                 <Layers className="h-4 w-4 text-[#34d399]" />
                 <span>Cards{dueCardCount > 0 ? ` (${dueCardCount})` : ''}</span>
@@ -2424,6 +2633,14 @@ export const App: React.FC = () => {
           onUpdateNotes={(next) => {
             setNotes(next);
             logClick('update_notes', { count: next.length });
+          }}
+          onOpenDiagramToken={(token) => {
+            if (pinnedSplit) setShowNotes(false);
+            handleOpenDiagramToken(token);
+          }}
+          onOpenSourceLink={(href, label) => {
+            if (pinnedSplit) setShowNotes(false);
+            handleOpenSourceLink(href, label);
           }}
         />
       )}

@@ -7,6 +7,15 @@ import type {
 } from '@/types/study';
 import { formatRoadmapForPrompt } from '@/utils/roadmapUtils';
 
+export type SyllabusMapperPhase = 'initial' | 'next-unit' | 'roadmap';
+
+export interface SyllabusMappingProgress {
+  detectedUnitCount?: number;
+  detectedUnitList?: string;
+  completedUnitNumbers: number[];
+  nextUnitNumber: number;
+}
+
 interface PromptContextOptions {
   projectName: string;
   selectedPaths: string[];
@@ -22,8 +31,254 @@ interface PromptContextOptions {
   hasConversationId?: boolean;
   hasRoadmapAlready?: boolean;
   tokenSaver?: boolean;
+  syllabusMapperPhase?: SyllabusMapperPhase;
+  syllabusProgress?: SyllabusMappingProgress;
+  exhaustiveStandardAnswer?: boolean;
   userMessage: string;
   isFirstTurn: boolean;
+}
+
+export function collectSubtreeTitles(node: StudyTopicNode): string[] {
+  const titles: string[] = [node.title];
+  for (const child of node.children ?? []) {
+    titles.push(...collectSubtreeTitles(child));
+  }
+  return titles;
+}
+
+export function formatTargetSubtreeOutline(node: StudyTopicNode, depth = 0): string {
+  const indent = '  '.repeat(depth);
+  const lines = [`${indent}- (${node.level}) ${node.title}`];
+  for (const child of node.children ?? []) {
+    lines.push(formatTargetSubtreeOutline(child, depth + 1));
+  }
+  return lines.join('\n');
+}
+
+export const SYLLABUS_MAPPER_PROMPT = `ROLE
+You are an exam-focused syllabus mapper. You work for any subject and any university or board. Use my uploaded sources as the main base.
+
+STEP 0: DETECT (do this silently first, then print a 4-line summary)
+Read all sources. Find the syllabus document (a file or section named syllabus, course outline, curriculum, scheme or similar). From it, detect:
+1. Subject name and code
+2. University, board or exam pattern (for example AKTU, VTU, GATE, CBSE, university semester exam). If not stated, write "not stated".
+3. Number of units, in the syllabus order, with their exact titles
+4. Exam style hints from the sources (marks per question, numerical vs theory weight, previous year questions)
+Print them like this, then continue:
+Subject: ... | Exam pattern: ... | Units found: N | Style: ...
+If you cannot find a syllabus, do not guess. Build the units from the headings and structure of my notes, and say so in the summary line.
+
+UNIT COUNT (decide this yourself, never assume)
+- The number of units is not fixed. It can be 3, 4, 5, 6, 8 or any other number. Count what the syllabus actually lists.
+- Units may be called Unit, Module, Chapter, Part, Section or numbered I, II, III or 1, 2, 3. Treat them all as units.
+- If the syllabus has sub-parts inside one unit (for example Unit 3: Part A and Part B), keep them inside that one unit. Do not split them into separate units.
+- If my notes have more or fewer divisions than the syllabus, follow the syllabus. Place the extra note sections in the closest unit.
+- If two or more sources disagree on the unit count, use the official syllabus document. Mention the difference in the summary line.
+- Print the full numbered list of unit titles in the detection summary, so I can check the count. Then continue.
+- Use the detected count everywhere: every unit from Unit 1 to Unit N, and the roadmap steps must all follow the real unit count.
+
+GOAL
+Give me the COMPLETE topic tree of the whole subject: topics, subtopics and sub-subtopics. Nothing important may be missing, even a tiny point that can fetch 1 or 2 marks. Then give me a topic-wise study roadmap.
+
+HOW TO WORK
+1. Build the tree from my sources. Follow the unit titles and order of the syllabus. Cover every unit and every topic named in the syllabus, even if my notes do not cover it.
+2. Merge duplicates. If the same topic appears in several sources, notes or units, list it ONCE in the best unit with all its sub-points combined. Never list a topic twice anywhere in the answer, including the roadmap.
+3. Build your own GAP CHECKLIST: think of what a standard textbook for this subject at this level would cover, plus what is usually asked in exams of this pattern (definitions, types, algorithms, formulas, derivations, comparisons, diagrams, case studies, numerical types, applications, advantages and disadvantages). Compare it with my sources. For every item that is missing or only mentioned in passing in my sources, still add it in the right place of the tree and tag it [NOT IN SOURCES]. Only name the topic and its short sub-points. Do not explain it.
+4. Do not invent content for topics that are in my sources. Do not add topics that are outside the syllabus or outside the level of this course.
+
+NUMBERING AND STRUCTURE (strict)
+- Group by the units you detected. Heading: UNIT 1: <title from syllabus>
+- Number every level:
+  Topic: 1. , 2. , 3. ...
+  Subtopic: 1.1 , 1.2 , 1.3 ...
+  Sub-subtopic: 1.1.1 , 1.1.2 ...
+- Numbering restarts inside each unit.
+- Each line is a short label (3 to 10 words). No paragraphs. No definitions.
+- Add tags only where they apply:
+  [N] = numerical or calculation question possible
+  [D] = diagram usually asked
+  [T] = table or comparison usually asked
+  [C] = code, program, circuit, pseudocode or algorithm usually asked
+  [P] = proof, derivation or theorem usually asked
+  [NOT IN SOURCES] = missing or very thin in my sources
+- Include every: definition, type, classification, law, theorem, formula, algorithm, method, condition, advantage, disadvantage, comparison, example, case study, application, diagram and numerical type that can be asked.
+
+OUTPUT MODE (all units and roadmap in ONE complete reply)
+- Output EVERYTHING in ONE single response — do NOT stop at Unit 1 and do NOT ask the user to "Say NEXT" or "Say ROADMAP".
+- Output in this exact order:
+  1. STEP 0 detection summary ("Subject: ... | Exam pattern: ... | Units found: N | Style: ...") and the full numbered list of all N unit titles.
+  2. ALL N units from UNIT 1 through UNIT N in exact syllabus order. At the end of each unit add one line: "Missing from sources in this unit:" followed by its [NOT IN SOURCES] topics.
+  3. The complete ROADMAP study table across all N units.
+- Do not shorten later units. Every unit from Unit 1 to Unit N must have the exact same depth.
+
+ROADMAP
+Give a topic-wise study roadmap as a table with these columns: Step, Topics (use the tree numbers, for example "Unit 2: 3.1 to 3.4"), Why this order, What to practise (numerical types, diagrams, algorithms, derivations to write), Time needed (Light, Medium, Heavy).
+- Order by dependency (what must be learned before what), then by marks and difficulty.
+- Put numerical-heavy or derivation-heavy topics in their own early steps.
+- Add a final step for all [NOT IN SOURCES] topics, then previous-year-question practice.
+- Each topic appears in exactly one step. No repeats.
+
+FINAL CHECK (before reply)
+- All N units (Unit 1 through Unit N) and the ROADMAP table are included in this single response.
+- The unit count matches the syllabus, and the unit list matches what I was shown at the start.
+- No topic or subtopic appears twice.
+- Every line is numbered in the 1. / 1.1 / 1.1.1 style.
+- Every topic named in the syllabus is present.
+- Nothing from my sources is skipped.`;
+
+const SYLLABUS_MAPPER_SIDEBAR_SYNC_NOTE = `APP SIDEBAR SYNC & FULL-CONTEXT COVERAGE (REQUIRED):
+- You MUST inspect EVERY relevant file listed in SOURCE CONTEXT (syllabus, all unit notes, question banks, practice sheets, and PYQ papers) — NEVER stop after reading only a few files. Structure everything in the selected context per the prompt above.
+- After printing ALL N units and the ROADMAP table, append ONE complete [[ROADMAP]]...[[/ROADMAP]] JSON array containing EVERY SINGLE UNIT from UNIT 1 through UNIT N (levels: "unit" -> "topic" -> "subtopic" -> "subsubtopic", keeping the exact numbered titles & tags) so the app's Roadmap sidebar populates all N units at once:
+[[ROADMAP]]
+[
+  {"title":"UNIT 1: <title>","level":"unit","children":[{"title":"1. <Topic>","level":"topic","children":[{"title":"1.1 <Subtopic>","level":"subtopic","children":[{"title":"1.1.1 <Sub-subtopic>","level":"subsubtopic","children":[]}]}]}]},
+  {"title":"UNIT N: <title>","level":"unit","children":[...]}
+]
+[[/ROADMAP]]
+- CRITICAL: Do NOT put only Unit 1 inside [[ROADMAP]]...[[/ROADMAP]] — include ALL N units in that JSON array!
+- Do NOT wrap the visible topic tree in [[STANDARD_ANSWER]] tags.`;
+
+const SYLLABUS_MAPPER_ROADMAP_RULES = `ROADMAP (when I say ROADMAP)
+Give a topic-wise study roadmap as a table with these columns: Step, Topics (use the tree numbers, for example "Unit 2: 3.1 to 3.4"), Why this order, What to practise (numerical types, diagrams, algorithms, derivations to write), Time needed (Light, Medium, Heavy).
+- Order by dependency (what must be learned before what), then by marks and difficulty.
+- Put numerical-heavy or derivation-heavy topics in their own early steps.
+- Add a final step for all [NOT IN SOURCES] topics, then previous-year-question practice.
+- Each topic appears in exactly one step. No repeats.
+
+FINAL CHECK (before reply)
+- The unit count matches the syllabus, and the unit list matches what I was shown at the start.
+- No topic or subtopic appears twice.
+- Every topic named in the syllabus is present across the steps.
+- Nothing from my sources is skipped.
+- Do NOT emit [[STANDARD_ANSWER]] tags.`;
+
+export function isSyllabusMapperSessionActive(
+  messages: Array<{ role: string; content: string }>,
+): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'assistant' || !m.content?.trim()) continue;
+    const text = m.content;
+    return (
+      /Say\s+NEXT\s+for\s+Unit\b/i.test(text) ||
+      /Missing\s+from\s+sources\s+in\s+this\s+unit:/i.test(text) ||
+      /(?:wait(?:ing)?\s+(?:for\s+)?(?:you\s+to\s+say\s+)?["'`]?ROADMAP["'`]?|\bsay\s+["'`]?ROADMAP["'`]?\b)/i.test(
+        text,
+      )
+    );
+  }
+  return false;
+}
+
+export function detectSyllabusMapperContinuation(
+  messages: Array<{ role: string; content: string }>,
+  userMessage: string,
+): SyllabusMapperPhase | undefined {
+  if (!isSyllabusMapperSessionActive(messages)) return undefined;
+  if (/^\s*(?:(?:give|show|build|generate)\s+(?:me\s+)?(?:the\s+)?)?roadmap\b/i.test(userMessage)) {
+    return 'roadmap';
+  }
+  if (/^\s*(?:next(?:\s+unit)?|continue|proceed|unit\s*\d+)\b/i.test(userMessage)) {
+    return 'next-unit';
+  }
+  return undefined;
+}
+
+/**
+ * Extracts detected unit count, unit list, and already-completed unit numbers
+ * from the active Syllabus Mapper run in `messages`.
+ */
+export function extractSyllabusMappingProgress(
+  messages: Array<{ role: string; content: string }>,
+): SyllabusMappingProgress {
+  let startIdx = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'assistant' && /Subject:.*\|\s*Units\s+found:\s*\d+/i.test(m.content || '')) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  let detectedUnitCount: number | undefined;
+  let detectedUnitList: string | undefined;
+  const unitSet = new Set<number>();
+
+  for (let i = startIdx; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role !== 'assistant' || !m.content) continue;
+    const text = m.content;
+
+    const countMatch = text.match(/Units\s+found:\s*(\d+)/i);
+    if (countMatch) {
+      const parsed = Number(countMatch[1]);
+      if (Number.isFinite(parsed) && parsed > 0) detectedUnitCount = parsed;
+    }
+
+    if (!detectedUnitList && countMatch) {
+      const afterSummary = text.slice(text.indexOf(countMatch[0]) + countMatch[0].length);
+      const beforeUnit1 = afterSummary.split(/^(?:#{1,4}\s*)?UNIT\s+1\s*[:.\-–]/im)[0] ?? '';
+      const listLines = beforeUnit1
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^\d+[.)]\s+\S+/.test(l));
+      if (listLines.length > 0) {
+        detectedUnitList = listLines.join('\n');
+      }
+    }
+
+    for (const um of text.matchAll(/^(?:#{1,4}\s*)?UNIT\s+(\d+)\s*[:.\-–]/gim)) {
+      const uNum = Number(um[1]);
+      if (Number.isFinite(uNum) && uNum > 0) unitSet.add(uNum);
+    }
+  }
+
+  const completedUnitNumbers = Array.from(unitSet).sort((a, b) => a - b);
+  const highest = completedUnitNumbers.length > 0 ? completedUnitNumbers[completedUnitNumbers.length - 1] : 0;
+  return {
+    detectedUnitCount,
+    detectedUnitList,
+    completedUnitNumbers,
+    nextUnitNumber: highest + 1,
+  };
+}
+
+/**
+ * Determines the next automatic command ('NEXT' or 'ROADMAP') when the AI button
+ * auto-chains through all detected syllabus units. Returns null when complete.
+ */
+export function detectAutoSyllabusNextStep(
+  lastAssistantText: string,
+  messages: Array<{ role: string; content: string }>,
+): 'NEXT' | 'ROADMAP' | null {
+  const text = (lastAssistantText || '').trim();
+  if (!text) return null;
+
+  // Already delivered the final roadmap table
+  if (/\|\s*Step\s*\|\s*Topics\s*\|/i.test(text)) {
+    return null;
+  }
+
+  if (
+    /(?:All\s+\d+\s+units\s+done|\bsay\s+["'`]?ROADMAP["'`]?|wait(?:ing)?\s+(?:for\s+)?(?:you\s+to\s+say\s+)?["'`]?ROADMAP["'`]?)/i.test(
+      text,
+    )
+  ) {
+    return 'ROADMAP';
+  }
+
+  if (/(?:Say|Type|Reply)\s+["'`]?NEXT["'`]?(?:\s+for\s+Unit\s+\d+)?/i.test(text)) {
+    return 'NEXT';
+  }
+
+  const progress = extractSyllabusMappingProgress(messages);
+  if (progress.detectedUnitCount && progress.completedUnitNumbers.length > 0) {
+    const highest = progress.completedUnitNumbers[progress.completedUnitNumbers.length - 1];
+    if (highest < progress.detectedUnitCount) return 'NEXT';
+    return 'ROADMAP';
+  }
+
+  return null;
 }
 
 const STOP_WORDS = new Set([
@@ -96,7 +351,7 @@ export function selectRelevantPaths(
   }
 
   const keywords = extractKeywords(
-    opts.activeTopic?.title,
+    ...(opts.activeTopic ? collectSubtreeTitles(opts.activeTopic) : []),
     opts.threadTitle,
     opts.userMessage,
   );
@@ -154,6 +409,8 @@ function summarizeSelectedContext(
     filteredOutCount?: number;
     totalSelectedCount?: number;
     tokenSaver?: boolean;
+    maxFileLines?: number;
+    includeAllSources?: boolean;
   },
 ): string {
   if (selectedPaths.length === 0) {
@@ -161,7 +418,11 @@ function summarizeSelectedContext(
   }
 
   const compact = Boolean(options?.compactDeltaOnly);
-  const tokenSaver = options?.tokenSaver ?? true;
+  const includeAllSources = Boolean(options?.includeAllSources);
+  const tokenSaver = includeAllSources ? false : (options?.tokenSaver ?? true);
+  const maxFileLines = includeAllSources
+    ? Math.max(selectedPaths.length, 200)
+    : (options?.maxFileLines ?? 35);
   const selectedSet = new Set(selectedPaths.map((p) => p.toLowerCase()));
   const pyqSet = new Set(pyqPaths.map((p) => p.toLowerCase()));
   const fileLines: string[] = [];
@@ -169,10 +430,13 @@ function summarizeSelectedContext(
   const ocrSnippets: string[] = [];
 
   if (sourceIndex) {
+    const seenIndexed = new Set<string>();
     for (const f of sourceIndex.files) {
-      if (!selectedSet.has(f.relPath.toLowerCase())) continue;
-      const isPyq = pyqSet.has(f.relPath.toLowerCase()) || /pyq|question|paper|20\d{2}/i.test(f.relPath);
-      const headingLimit = compact ? 3 : tokenSaver ? 10 : 6;
+      const low = f.relPath.toLowerCase();
+      if (!selectedSet.has(low)) continue;
+      seenIndexed.add(low);
+      const isPyq = pyqSet.has(low) || /pyq|question|paper|20\d{2}/i.test(f.relPath);
+      const headingLimit = compact ? 3 : includeAllSources ? 25 : tokenSaver ? 10 : 6;
       const topHeadings = f.headings
         .slice(0, headingLimit)
         .map((h) => (h.page ? `${h.title} (p.${h.page})` : h.title));
@@ -180,11 +444,19 @@ function summarizeSelectedContext(
         `- ${f.relPath}${isPyq ? ' [PYQ]' : ''} [${f.pageCount}p]${topHeadings.length ? ` | Headings: ${topHeadings.join('; ')}` : ''}`,
       );
       if (!compact && f.ocrText) {
-        ocrSnippets.push(`- ${f.relPath} (OCR): ${f.ocrText.slice(0, 220)}`);
+        ocrSnippets.push(`- ${f.relPath} (OCR): ${f.ocrText.slice(0, includeAllSources ? 400 : 220)}`);
       }
     }
 
-    const diagLimit = compact ? 15 : tokenSaver ? 30 : 60;
+    // Ensure selected files not yet present in sourceIndex are still listed in context
+    for (const relPath of selectedPaths) {
+      const low = relPath.toLowerCase();
+      if (seenIndexed.has(low)) continue;
+      const isPyq = pyqSet.has(low) || /pyq|question|paper|20\d{2}/i.test(relPath);
+      fileLines.push(`- ${relPath}${isPyq ? ' [PYQ]' : ''}`);
+    }
+
+    const diagLimit = compact ? 15 : includeAllSources ? 120 : tokenSaver ? 30 : 60;
     for (const d of sourceIndex.diagrams) {
       if (!selectedSet.has(d.file.toLowerCase())) continue;
       const loc = d.page ? String(d.page) : d.line ? `L${d.line}` : '1';
@@ -192,7 +464,7 @@ function summarizeSelectedContext(
       if (diagramLines.length >= diagLimit) break;
     }
   } else {
-    for (const p of selectedPaths.slice(0, compact ? 15 : 40)) {
+    for (const p of selectedPaths.slice(0, compact ? 15 : Math.max(40, maxFileLines))) {
       fileLines.push(`- ${p}`);
     }
   }
@@ -200,9 +472,11 @@ function summarizeSelectedContext(
   const scopeNote =
     options?.filteredOutCount && options.filteredOutCount > 0
       ? `SMART TOKEN-SAVER FOCUS (${selectedPaths.length} topic-matched of ${options.totalSelectedCount} checked files; prioritized to avoid reading unrelated units):`
-      : compact
-        ? `ACTIVE FILES (${selectedPaths.length} checked — already in session context; inspect only 1 targeted file if a new detail is needed):`
-        : `ACTIVE SELECTED CONTEXT FILES (${selectedPaths.length} selected; inspect files selectively using their indexed headings & page numbers):`;
+      : includeAllSources
+        ? `ALL SELECTED SOURCES IN CONTEXT (${selectedPaths.length} files — inspect EVERY relevant syllabus, notes, question bank, practice sheet, and PYQ file below so nothing in context is skipped):`
+        : compact
+          ? `ACTIVE FILES (${selectedPaths.length} checked — already in session context; inspect only 1 targeted file if a new detail is needed):`
+          : `ACTIVE SELECTED CONTEXT FILES (${selectedPaths.length} selected; inspect files selectively using their indexed headings & page numbers):`;
 
   if (compact) {
     return [
@@ -217,12 +491,13 @@ function summarizeSelectedContext(
       .join('\n');
   }
 
+  const ocrLimit = includeAllSources ? ocrSnippets.length : 8;
   return [
     scopeNote,
-    ...fileLines.slice(0, 35),
-    fileLines.length > 35 ? `...and ${fileLines.length - 35} more files.` : '',
+    ...fileLines.slice(0, maxFileLines),
+    fileLines.length > maxFileLines ? `...and ${fileLines.length - maxFileLines} more files.` : '',
     '',
-    ocrSnippets.length > 0 ? `EXTRACTED OCR TEXT FROM HANDWRITTEN/IMAGE NOTES:\n${ocrSnippets.slice(0, 8).join('\n')}\n` : '',
+    ocrSnippets.length > 0 ? `EXTRACTED OCR TEXT FROM HANDWRITTEN/IMAGE NOTES:\n${ocrSnippets.slice(0, ocrLimit).join('\n')}\n` : '',
     diagramLines.length > 0
       ? `INDEXED DIAGRAMS & FIGURES IN SELECTED SOURCES (use these exact parameters for [[DIAGRAM|...]] links!):\n${diagramLines.join('\n')}`
       : 'No pre-indexed diagram markers in selected files yet (you may still inspect PDFs/Markdown directly).',
@@ -231,11 +506,98 @@ function summarizeSelectedContext(
     .join('\n');
 }
 
+function buildSyllabusMapperPrompt(
+  opts: PromptContextOptions,
+  phase: SyllabusMapperPhase,
+  isResumedDelta: boolean,
+): string {
+  const contextPacket = summarizeSelectedContext(
+    opts.selectedPaths,
+    opts.pyqPaths ?? [],
+    opts.sourceIndex,
+    {
+      compactDeltaOnly: false,
+      filteredOutCount: 0,
+      totalSelectedCount: opts.selectedPaths.length,
+      tokenSaver: false,
+      maxFileLines: Math.max(opts.selectedPaths.length, 200),
+      includeAllSources: true,
+    },
+  );
+
+  const progressNote = opts.syllabusProgress
+    ? [
+        opts.syllabusProgress.detectedUnitCount
+          ? `DETECTED TOTAL UNITS: ${opts.syllabusProgress.detectedUnitCount}`
+          : '',
+        opts.syllabusProgress.detectedUnitList
+          ? `DETECTED SYLLABUS UNIT LIST:\n${opts.syllabusProgress.detectedUnitList}`
+          : '',
+        opts.syllabusProgress.completedUnitNumbers.length > 0
+          ? `ALREADY OUTPUT UNITS: ${opts.syllabusProgress.completedUnitNumbers.map((n) => `UNIT ${n}`).join(', ')}`
+          : '',
+        phase === 'next-unit'
+          ? `TARGET UNIT FOR THIS TURN: Output ONLY UNIT ${opts.syllabusProgress.nextUnitNumber}${
+              opts.syllabusProgress.detectedUnitCount
+                ? ` of ${opts.syllabusProgress.detectedUnitCount}`
+                : ''
+            } (do NOT repeat earlier units).`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
+  let instructionBlock: string;
+  if (phase === 'initial' || !isResumedDelta) {
+    const phaseDirective =
+      phase === 'initial'
+        ? 'CURRENT TURN: Execute STEP 0 (read all selected sources in context, detect the exact syllabus unit count without assuming, print the 4-line summary and full numbered list of unit titles), then output EVERY SINGLE UNIT (UNIT 1 through UNIT N) in full depth with "Missing from sources in this unit: ..." after each unit, then output the complete ROADMAP table across all N units, and end with ONE complete [[ROADMAP]]...[[/ROADMAP]] JSON array containing ALL N units. Do NOT stop at Unit 1.'
+        : phase === 'next-unit'
+          ? `CURRENT TURN: Output ONLY UNIT ${opts.syllabusProgress?.nextUnitNumber ?? '<NEXT>'} in full depth (never shorten later units), keeping the exact 1. / 1.1 / 1.1.1 numbering, short 3-10 word labels, tags, "Missing from sources in this unit: ...", either "Say NEXT for Unit ${(opts.syllabusProgress?.nextUnitNumber ?? 1) + 1}" or "All N units done. Say ROADMAP." and wait if this is the last unit, and the [[ROADMAP]]...[[/ROADMAP]] JSON block for this unit.`
+          : 'CURRENT TURN: Output ONLY the complete topic-wise study ROADMAP table across all detected units following the exact ROADMAP rules above (no repeats, dependency/marks/difficulty order, numerical/derivation early steps, final step for [NOT IN SOURCES] topics + PYQ practice).';
+
+    instructionBlock = `COURSE / PROJECT: "${opts.projectName}"
+
+${SYLLABUS_MAPPER_PROMPT}
+
+${SYLLABUS_MAPPER_SIDEBAR_SYNC_NOTE}
+
+${progressNote ? `${progressNote}\n\n` : ''}${phaseDirective}`;
+  } else if (phase === 'roadmap') {
+    instructionBlock = `[SYLLABUS MAPPER — FINAL ROADMAP PHASE]
+${progressNote ? `${progressNote}\n\n` : ''}${SYLLABUS_MAPPER_ROADMAP_RULES}`;
+  } else {
+    instructionBlock = `[SYLLABUS MAPPER — NEXT UNIT CONTINUATION]
+${progressNote ? `${progressNote}\n\n` : ''}Continue with ONLY UNIT ${opts.syllabusProgress?.nextUnitNumber ?? '<NEXT>'} from the detected unit list at the exact same depth as Unit 1.
+- Inspect EVERY relevant source in SOURCE CONTEXT for this unit (syllabus, notes, question banks, practice sheets, PYQs) so nothing from the context is skipped.
+- Follow the exact syllabus order and merge duplicates; add missing standard-textbook/exam items tagged [NOT IN SOURCES] using your GAP CHECKLIST.
+- Strict numbering restarting inside this unit: Heading "UNIT <K>: <title from syllabus>", Topic "1. ", Subtopic "1.1 ", Sub-subtopic "1.1.1 ".
+- Short labels (3 to 10 words), no paragraphs, no definitions, no [[STANDARD_ANSWER]] tags.
+- Apply tags only where applicable: [N], [D], [T], [C], [P], [NOT IN SOURCES].
+- End with "Missing from sources in this unit:" followed by its [NOT IN SOURCES] topics, then "Say NEXT for Unit <K+1>" (or "All N units done. Say ROADMAP." and wait if this is the last unit).
+- Append ONE [[ROADMAP]]...[[/ROADMAP]] JSON block for ONLY this unit so the Roadmap sidebar updates.`;
+  }
+
+  return `${instructionBlock}
+
+--- SOURCE CONTEXT ---
+${contextPacket}
+--- END SOURCE CONTEXT ---
+
+STUDENT MESSAGE:
+${opts.userMessage}`;
+}
+
 export function buildSocraticMentorPrompt(opts: PromptContextOptions): string {
   const studyMode = opts.studyMode ?? 'socratic';
   const pyqMarks = opts.pyqMarks ?? '5';
   const tokenSaver = opts.tokenSaver ?? true;
   const isResumedDelta = tokenSaver && !opts.isFirstTurn && Boolean(opts.hasConversationId);
+
+  if (opts.syllabusMapperPhase) {
+    return buildSyllabusMapperPrompt(opts, opts.syllabusMapperPhase, isResumedDelta);
+  }
 
   const modeRule =
     opts.mentorMode === 'strict-socratic'
@@ -268,10 +630,15 @@ ACTIVITY MODE: ORAL VIVA / RAPID FIRE:
 - Keep responses tight and conversational. Optionally emit [[FLASHCARDS]][{"front":"...","back":"...","topic":"..."}][[/FLASHCARDS]] when asked to generate flashcards.`;
   }
 
+  const exhaustiveStd = Boolean(opts.exhaustiveStandardAnswer && opts.activeTopic);
   const tokenEfficiencyRule = tokenSaver
     ? `7. TOKEN & TOOL EFFICIENCY (CRITICAL — DO NOT REDUCE TEACHING QUALITY):
    - Use the indexed headings + page numbers below first before reading files on disk.
-   - Read AT MOST 1 best-matching PDF/note file for the current question (or only specific lines/pages needed). Never read multiple redundant PDFs covering the same unit in parallel unless a concept/formula is missing from the first file.
+   - ${
+     exhaustiveStd
+       ? 'Inspect ALL relevant selected source files needed so every single topic, subtopic, and sub-subtopic in the target subtree is covered thoroughly from context.'
+       : 'Read AT MOST 1 best-matching PDF/note file for the current question (or only specific lines/pages needed). Never read multiple redundant PDFs covering the same unit in parallel unless a concept/formula is missing from the first file.'
+   }
    - ${
      opts.hasRoadmapAlready
        ? 'A Topic Roadmap is ALREADY loaded in the sidebar. Do NOT regenerate a huge [[ROADMAP]] JSON block unless the student asks to add/rebuild topics.'
@@ -285,7 +652,20 @@ ACTIVITY MODE: ORAL VIVA / RAPID FIRE:
     ? `\nACTIVE STUDY ROADMAP (YOU MUST FOLLOW THIS EXACT SECTION SEQUENCE):\n${roadmapOutline}\n`
     : '';
 
-  const systemBlock = opts.isFirstTurn || !isResumedDelta
+  const targetSubtreeOutline = exhaustiveStd && opts.activeTopic ? formatTargetSubtreeOutline(opts.activeTopic) : '';
+  const exhaustiveStdDirective = exhaustiveStd && opts.activeTopic
+    ? `\nEXHAUSTIVE STANDARD ANSWER MANDATE (CLICKED "STD" ON ${opts.activeTopic.level.toUpperCase()}: "${opts.activeTopic.title}"):
+- Deliver ONE complete, exhaustive, exam-ready answer inside [[STANDARD_ANSWER]]...[[/STANDARD_ANSWER]] strictly grounded in the selected source context.
+- You MUST cover EVERY SINGLE nested item in the target hierarchy below—every topic, every subtopic, and every sub-subtopic—in full depth, NO MATTER HOW LONG the response becomes:
+${targetSubtreeOutline}
+- STRICT COMPLETENESS RULES:
+  1. Create a dedicated, clearly numbered/headed section inside [[STANDARD_ANSWER]] for EVERY item listed above (unit -> topic -> subtopic -> sub-subtopic), in exact hierarchical order.
+  2. NEVER summarize, skip, merge away, or use "etc." / "similarly" / "covered briefly" to shorten later topics, subtopics, or sub-subtopics. Give EVERY leaf and sub-item its own complete, self-contained detailed answer.
+  3. For EACH item (as applicable from context & tags): include formal definition, full explanation/mechanism, step-by-step derivations/proofs in $$...$$ display math, key formulas, solved numerical examples/types (Given / Formula / Step-by-step Calculation / Final Answer), comparison tables, algorithms/code/circuits, advantages/disadvantages/applications, exam key points, and relevant [[DIAGRAM|...]] tags on standalone lines.
+  4. Inspect all relevant selected source files (notes, textbook PDFs, PYQs) so nothing from the context is missed. If a nested item is tagged [NOT IN SOURCES] or absent from the selected sources, explicitly note "(Not detailed in selected sources)" and still provide complete standard exam-level coverage for that item.\n`
+    : '';
+
+  const systemBlock = opts.isFirstTurn || !isResumedDelta || exhaustiveStd
     ? `You are my dedicated Academic Course & Exam Socratic Mentor for "${opts.projectName}".
 
 CORE RULES:
@@ -343,6 +723,7 @@ ${activityInstructions}
         isPyqMode: studyMode === 'pyq-grader',
         pyqPaths: opts.pyqPaths,
         isFirstTurn: opts.isFirstTurn,
+        maxFiles: exhaustiveStd ? 25 : 7,
       })
     : { paths: opts.selectedPaths, filteredOutCount: 0 };
 
@@ -351,15 +732,16 @@ ${activityInstructions}
     opts.pyqPaths ?? [],
     opts.sourceIndex,
     {
-      compactDeltaOnly: isResumedDelta,
+      compactDeltaOnly: exhaustiveStd ? false : isResumedDelta,
       filteredOutCount: scopedSelection.filteredOutCount,
       totalSelectedCount: opts.selectedPaths.length,
       tokenSaver,
+      maxFileLines: exhaustiveStd ? 60 : 35,
     },
   );
 
   return `${systemBlock}
-${activeTopicLine}${roadmapSection}
+${activeTopicLine}${exhaustiveStdDirective}${roadmapSection}
 --- SOURCE CONTEXT ---
 ${contextPacket}
 --- END SOURCE CONTEXT ---

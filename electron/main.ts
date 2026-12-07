@@ -203,9 +203,9 @@ function registerIpc(): void {
 
   ipcMain.handle('projects:readSession', (_evt, projectId: string) => store.readSession(projectId));
 
-  ipcMain.handle('projects:saveSession', (_evt, projectId: string, state: ProjectSessionState) => {
-    store.saveSession(projectId, state);
-  });
+  ipcMain.handle('projects:saveSession', (_evt, projectId: string, state: ProjectSessionState) =>
+    store.saveSessionAsync(projectId, state),
+  );
 
   ipcMain.handle('projects:readAppState', () => store.readAppState());
 
@@ -216,7 +216,7 @@ function registerIpc(): void {
   ipcMain.handle(
     'projects:logActivity',
     (_evt, projectId: string, action: string, detail?: Record<string, unknown>) => {
-      store.appendActivityLog(projectId, action, detail);
+      store.appendActivityLogAsync(projectId, action, detail);
     },
   );
 
@@ -229,11 +229,11 @@ function registerIpc(): void {
   );
 
   ipcMain.handle('fs:readTextFile', (_evt, absPath: string) =>
-    fs.readFileSync(path.resolve(absPath), 'utf-8'),
+    fs.promises.readFile(path.resolve(absPath), 'utf-8'),
   );
 
-  ipcMain.handle('fs:readBinaryFile', (_evt, absPath: string) => {
-    const buf = fs.readFileSync(path.resolve(absPath));
+  ipcMain.handle('fs:readBinaryFile', async (_evt, absPath: string) => {
+    const buf = await fs.promises.readFile(path.resolve(absPath));
     return new Uint8Array(buf);
   });
 
@@ -685,6 +685,7 @@ app.on('before-quit', () => {
   stopSpeechProcess(true);
   agyManager.killAll();
   companionServer?.stop();
+  void store?.flushPendingSaves();
 });
 
 app.on('window-all-closed', () => {

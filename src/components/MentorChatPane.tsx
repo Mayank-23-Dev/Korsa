@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -67,11 +67,12 @@ import type {
   TtsVoiceInfo,
 } from '@/types/study';
 import {
-  decodeDiagramStudyUrl,
+  convertDiagramTokens,
   parseMentorContent,
   rehypeLiteralBr,
   type ParsedDiagramToken,
 } from '@/utils/citationParser';
+import { buildStudyMarkdownComponents } from '@/components/studyMarkdownComponents';
 
 export interface DroppedChatSourceRef {
   relPath: string;
@@ -124,81 +125,14 @@ interface MentorChatPaneProps {
 }
 
 function cleanTextForNote(raw: string): string {
-  return raw
+  const stripped = raw
     .replace(/(?:```[a-z]*\s*\n?)?\[\[ROADMAP\]\][\s\S]*?\[\[\/ROADMAP\]\](?:\s*```)?/gi, '')
     .replace(/(?:```[a-z]*\s*\n?)?\[\[FLASHCARDS\]\][\s\S]*?\[\[\/FLASHCARDS\]\](?:\s*```)?/gi, '')
+    .replace(/\[\[ROADMAP_(?:ACTIVE|DERIVED)\|[^\]]+\]\]\s*/gi, '')
     .replace(/\[\[STANDARD_ANSWER\]\]\s*/gi, '\n### Standard Answer\n\n')
-    .replace(/\[\[\/STANDARD_ANSWER\]\]/gi, '\n')
-    .replace(
-      /\[\[DIAGRAM\|([^|\]]+)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\]/gi,
-      (_f, file: string, loc: string, _fig: string, caption: string) =>
-        `> **Diagram Reference:** ${caption.trim() || file.trim()} (\`${file.trim()}\`${loc.trim() ? `, ${loc.trim()}` : ''})`,
-    )
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
+    .replace(/\[\[\/STANDARD_ANSWER\]\]/gi, '\n');
 
-function flattenChildrenText(node: React.ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(flattenChildrenText).join('');
-  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
-    return flattenChildrenText(node.props.children);
-  }
-  return '';
-}
-
-function buildMarkdownComponents(
-  onOpenDiagramToken: (token: ParsedDiagramToken) => void,
-  onOpenSourceLink: (href: string, label?: string) => void,
-) {
-  return {
-    a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
-      const diagToken = href ? decodeDiagramStudyUrl(href) : null;
-      if (diagToken) {
-        return (
-          <button
-            type="button"
-            onClick={() => onOpenDiagramToken(diagToken)}
-            className="my-1 mr-1.5 inline-flex items-center gap-2 rounded-lg border border-[#38bdf8]/45 bg-[#38bdf8]/10 px-2.5 py-1 text-left font-sans text-xs font-medium text-[#7dd3fc] transition hover:border-[#38bdf8] hover:bg-[#38bdf8]/20"
-          >
-            <Eye className="h-3.5 w-3.5 shrink-0 text-[#38bdf8]" />
-            <span>{children}</span>
-          </button>
-        );
-      }
-
-      const isExternalWeb = Boolean(href && /^https?:\/\//i.test(href));
-      if (href && !isExternalWeb) {
-        const label = flattenChildrenText(children);
-        return (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onOpenSourceLink(href, label);
-            }}
-            className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-1.5 py-0.5 font-sans text-[12px] font-medium text-[#7dd3fc] transition hover:border-[#38bdf8] hover:bg-[#38bdf8]/20"
-            title={`Open inside Socratic Viewer (${href})`}
-          >
-            <FileText className="h-3 w-3 shrink-0 text-[#38bdf8]" />
-            <span>{children}</span>
-          </button>
-        );
-      }
-
-      return (
-        <a
-          href={href}
-          target="_blank"
-          rel="noreferrer"
-          className="text-[#38bdf8] underline decoration-[#38bdf8]/40 underline-offset-2 hover:text-[#7dd3fc]"
-        >
-          {children}
-        </a>
-      );
-    },
-  };
+  return convertDiagramTokens(stripped).replace(/\n{3,}/g, '\n\n').trim();
 }
 
 interface ReadAloudController {
@@ -353,7 +287,7 @@ function ensureGlobalReadShortcuts(): void {
 const StandardAnswerCard: React.FC<{
   content: string;
   defaultOpen?: boolean;
-  markdownComponents: ReturnType<typeof buildMarkdownComponents>;
+  markdownComponents: ReturnType<typeof buildStudyMarkdownComponents>;
   onSaveNote?: () => void;
 }> = ({ content, defaultOpen = true, markdownComponents, onSaveNote }) => {
   const [open, setOpen] = useState(defaultOpen);
@@ -1348,6 +1282,307 @@ const StandardAnswerCard: React.FC<{
   );
 };
 
+interface ChatMessageItemProps {
+  msg: ChatMessage;
+  mentorMode: MentorMode;
+  activeTopicTitle?: string;
+  markdownComponents: ReturnType<typeof buildStudyMarkdownComponents>;
+  onSaveToNotes: (title: string, content: string) => void;
+}
+
+const ChatMessageItem = React.memo<ChatMessageItemProps>(
+  ({ msg, mentorMode, activeTopicTitle, markdownComponents, onSaveToNotes }) => {
+    const [justSaved, setJustSaved] = useState(false);
+
+    const renderedBody = useMemo(() => {
+      if (msg.role === 'user' || !msg.content) return null;
+      const { cleanMarkdown, standardAnswers } = parseMentorContent(msg.content);
+      const segments = cleanMarkdown.split(
+        /(> \[\[(?:STD_CARD_\d+|ROADMAP_STREAMING|ROADMAP_READY_\d+|FLASHCARDS_STREAMING|FLASHCARDS_READY)\]\])/g,
+      );
+
+      return (
+        <div className="space-y-2">
+          {segments.map((seg, i) => {
+            const cardMatch = seg.match(/^> \[\[STD_CARD_(\d+)\]\]$/);
+            if (cardMatch) {
+              const idx = Number(cardMatch[1]);
+              const ans = standardAnswers[idx];
+              return ans ? (
+                <StandardAnswerCard
+                  key={`std-${i}`}
+                  content={ans}
+                  defaultOpen={
+                    mentorMode === 'guided-auto-standard' || idx === standardAnswers.length - 1
+                  }
+                  markdownComponents={markdownComponents}
+                  onSaveNote={() =>
+                    onSaveToNotes(
+                      activeTopicTitle ? `${activeTopicTitle} — Standard Answer` : 'Standard Answer Note',
+                      cleanTextForNote(ans),
+                    )
+                  }
+                />
+              ) : null;
+            }
+
+            if (seg === '> [[ROADMAP_STREAMING]]') {
+              return (
+                <div
+                  key={`rm-stream-${i}`}
+                  className="my-2 inline-flex items-center gap-2.5 rounded-xl border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-3.5 py-2 text-xs text-[#7dd3fc]"
+                >
+                  <span className="h-2 w-2 animate-ping rounded-full bg-[#38bdf8]" />
+                  <ListTree className="h-3.5 w-3.5 text-[#38bdf8]" />
+                  <span className="font-medium">
+                    Building Topic → Sub-topic → Sub-sub-topic Roadmap…
+                  </span>
+                </div>
+              );
+            }
+
+            const rmReady = seg.match(/^> \[\[ROADMAP_READY_(\d+)\]\]$/);
+            if (rmReady) {
+              return (
+                <div
+                  key={`rm-ready-${i}`}
+                  className="my-1.5 inline-flex items-center gap-2 rounded-lg border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-1.5 text-xs text-[#34d399]"
+                >
+                  <ListTree className="h-3.5 w-3.5" />
+                  <span>
+                    Synced <strong>{rmReady[1]}</strong> unit{rmReady[1] === '1' ? '' : 's'} to Topic
+                    Roadmap →
+                  </span>
+                </div>
+              );
+            }
+
+            if (seg === '> [[FLASHCARDS_STREAMING]]') {
+              return (
+                <div
+                  key={`fc-stream-${i}`}
+                  className="my-2 inline-flex items-center gap-2.5 rounded-xl border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-3.5 py-2 text-xs text-[#7dd3fc]"
+                >
+                  <span className="h-2 w-2 animate-ping rounded-full bg-[#38bdf8]" />
+                  <Layers className="h-3.5 w-3.5 text-[#38bdf8]" />
+                  <span className="font-medium">Generating Active-Recall Flashcards…</span>
+                </div>
+              );
+            }
+
+            if (seg === '> [[FLASHCARDS_READY]]') {
+              return (
+                <div
+                  key={`fc-ready-${i}`}
+                  className="my-1.5 inline-flex items-center gap-2 rounded-lg border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-1.5 text-xs text-[#34d399]"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>Added generated flashcards to your Cards deck</span>
+                </div>
+              );
+            }
+
+            if (!seg.trim()) return null;
+
+            return (
+              <div key={`md-${i}`} className="study-prose">
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm, remarkMath]}
+                  rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
+                  urlTransform={(url) => url}
+                  components={markdownComponents}
+                >
+                  {seg}
+                </ReactMarkdown>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }, [msg.role, msg.content, mentorMode, activeTopicTitle, markdownComponents, onSaveToNotes]);
+
+    return (
+      <div
+        data-doubt-source={
+          msg.role === 'user'
+            ? 'Your Question'
+            : activeTopicTitle
+              ? `Mentor Chat • ${activeTopicTitle}`
+              : 'Mentor Chat'
+        }
+        className={`korsa-msg-item rounded-2xl border p-4 shadow-sm transition-colors duration-150 sm:p-5 md:animate-slide-up ${
+          msg.role === 'user'
+            ? 'ml-auto max-w-[92%] border-[#38bdf8]/35 bg-[#101c3a] text-[#f5f5f4] sm:max-w-[85%]'
+            : 'border-white/10 bg-[#0d1018] text-[#e4e4e7] hover:border-[#38bdf8]/35'
+        }`}
+      >
+        <div className="mb-2 flex items-center justify-between font-sans text-xs text-[#71717a]">
+          <span
+            className={`font-semibold ${msg.role === 'user' ? 'text-[#38bdf8]' : 'text-[#a1a1aa]'}`}
+          >
+            {msg.role === 'user' ? 'You' : 'Socratic Mentor'}
+          </span>
+          <div className="flex items-center gap-2.5">
+            {msg.role === 'assistant' && msg.content && !msg.streaming && (
+              <button
+                type="button"
+                onClick={() => {
+                  const cleaned = cleanTextForNote(msg.content);
+                  if (!cleaned) return;
+                  const firstLine =
+                    cleaned
+                      .split('\n')
+                      .map((l) => l.replace(/^#+\s*|[*_`]/g, '').trim())
+                      .find((l) => l.length > 3) || 'Mentor Note';
+                  onSaveToNotes(activeTopicTitle || firstLine.slice(0, 48), cleaned);
+                  setJustSaved(true);
+                  window.setTimeout(() => setJustSaved(false), 1500);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#0d1018] px-2 py-0.5 font-sans text-[11px] font-medium text-[#a1a1aa] transition hover:border-[#f59e0b]/50 hover:text-[#fbbf24]"
+                title="Save this reply into Study Notes"
+              >
+                {justSaved ? (
+                  <Check className="h-3 w-3 text-[#10b981]" />
+                ) : (
+                  <NotebookPen className="h-3 w-3 text-[#f59e0b]" />
+                )}
+                <span>{justSaved ? 'Saved' : 'Save Note'}</span>
+              </button>
+            )}
+            {msg.usage?.total_tokens ? (
+              <span className="font-sans text-[11px] font-medium tabular-nums text-[#71717a]">
+                {msg.usage.total_tokens.toLocaleString()} tok
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Live tool activity chips */}
+        {msg.tools && msg.tools.length > 0 && (
+          <div className="mb-2.5 flex flex-wrap gap-1.5">
+            {msg.tools.slice(-4).map((t, idx) => (
+              <span
+                key={`${t.stepIndex}-${idx}`}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+                  t.state === 'ACTIVE'
+                    ? 'border-[#38bdf8]/40 bg-[#38bdf8]/10 text-[#38bdf8]'
+                    : 'border-[#27272a] bg-[#121217] text-[#a1a1aa]'
+                }`}
+              >
+                <Terminal className="h-2.5 w-2.5" />
+                <span>
+                  {t.toolName}: {t.summary || t.state}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {msg.error && (
+          <div className="mb-2 flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{msg.error}</span>
+          </div>
+        )}
+
+        {msg.role === 'user' ? (
+          <p className="whitespace-pre-wrap text-sm leading-relaxed">{msg.content}</p>
+        ) : msg.content ? (
+          renderedBody
+        ) : msg.streaming ? (
+          <span className="inline-flex items-center gap-2.5 font-mono text-xs text-[#38bdf8]">
+            <span className="inline-flex items-center gap-1">
+              <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              <span className="typing-dot typing-dot-2 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              <span className="typing-dot typing-dot-3 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+            </span>
+            <span>Thinking &amp; inspecting your selected sources…</span>
+          </span>
+        ) : null}
+      </div>
+    );
+  },
+);
+ChatMessageItem.displayName = 'ChatMessageItem';
+
+interface MessageListPaneProps {
+  messages: ChatMessage[];
+  mentorMode: MentorMode;
+  activeTopicTitle?: string;
+  markdownComponents: ReturnType<typeof buildStudyMarkdownComponents>;
+  onSaveToNotes: (title: string, content: string) => void;
+  onSendStarter: (starter: string) => void;
+  bottomRef: React.RefObject<HTMLDivElement | null>;
+}
+
+const STARTER_PROMPTS = [
+  'Break my selected sources into a Unit -> Sub-sub-topic study roadmap and start with the first concept.',
+  'I want to revise Unit 2 step-by-step using Socratic questions and diagram links.',
+  'Quiz me on high-yield exam pitfalls and 5-mark/10-mark derivations from these files.',
+  'Help me derive the core algorithms/theorems here one hint at a time.',
+];
+
+const MessageListPane = React.memo<MessageListPaneProps>(
+  ({
+    messages,
+    mentorMode,
+    activeTopicTitle,
+    markdownComponents,
+    onSaveToNotes,
+    onSendStarter,
+    bottomRef,
+  }) => {
+    if (messages.length === 0) {
+      return (
+        <div className="animate-scale-in mx-auto mt-6 max-w-xl rounded-3xl border border-white/15 bg-[#0d1018] p-6 shadow-xl sm:mt-10 sm:p-7">
+          <div className="flex items-center gap-2 font-sans text-xs font-semibold tracking-wide text-[#38bdf8]">
+            <Terminal className="h-4 w-4" />
+            <span>Socratic Mentor Ready</span>
+          </div>
+          <h2 className="mt-3 font-display text-lg font-semibold text-[#f5f5f4] sm:text-xl">
+            What unit or concept do you want to master today?
+          </h2>
+          <p className="mt-2 text-xs leading-relaxed text-[#a1a1aa]">
+            Check the PDFs, notes, or folders you want in the left{' '}
+            <strong className="text-[#e4e4e7]">Sources</strong> sidebar, then ask below. I will
+            break it into sub-sub-topics, quiz your intuition one hint at a time, and link diagrams
+            directly from your PDFs.
+          </p>
+          <div className="mt-4 grid gap-2 sm:grid-cols-2">
+            {STARTER_PROMPTS.map((starter) => (
+              <button
+                key={starter}
+                type="button"
+                onClick={() => onSendStarter(starter)}
+                className="rounded-xl border border-[#27272a] bg-[#08080a] p-3 text-left text-xs text-[#d4d4d8] transition-all duration-150 hover:-translate-y-0.5 hover:border-[#38bdf8]/60 hover:bg-[#121217] active:scale-[0.98]"
+              >
+                {starter}
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="mx-auto max-w-3xl space-y-4 sm:space-y-5">
+        {messages.map((msg) => (
+          <ChatMessageItem
+            key={msg.id}
+            msg={msg}
+            mentorMode={mentorMode}
+            activeTopicTitle={activeTopicTitle}
+            markdownComponents={markdownComponents}
+            onSaveToNotes={onSaveToNotes}
+          />
+        ))}
+        <div ref={bottomRef} />
+      </div>
+    );
+  },
+);
+MessageListPane.displayName = 'MessageListPane';
+
 export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   projectName,
   threads,
@@ -1383,7 +1618,6 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   onRemoveFocusedRef,
 }) => {
   const [draft, setDraft] = useState('');
-  const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
   const [isChatDragOver, setIsChatDragOver] = useState(false);
   const [timerSeconds, setTimerSeconds] = useState(5 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
@@ -1399,6 +1633,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
   const [voiceAutoRead, setVoiceAutoRead] = useState(false);
   const [attachedPhotos, setAttachedPhotos] = useState<AttachedPhoto[]>([]);
+  const [showMobileActions, setShowMobileActions] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const mobilePhotoInputRef = useRef<HTMLInputElement>(null);
   const isDictatingRef = useRef(false);
@@ -1420,6 +1655,17 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
   const stickToBottomRef = useRef(true);
   const prevMsgCountRef = useRef(messages.length);
   const wasStreamingRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
+  const onSaveToNotesRef = useRef(onSaveToNotes);
+  onSaveToNotesRef.current = onSaveToNotes;
+  const stableSaveToNotes = useCallback((title: string, content: string) => {
+    onSaveToNotesRef.current(title, content);
+  }, []);
+  const onSendMessageRef = useRef(onSendMessage);
+  onSendMessageRef.current = onSendMessage;
+  const stableSendMessage = useCallback((text: string) => {
+    onSendMessageRef.current(text);
+  }, []);
 
   // Sync default countdown duration when mark tier changes
   useEffect(() => {
@@ -1453,8 +1699,20 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     const msgAdded = messages.length > prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
     if (msgAdded || stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (messagesScrollRef.current) {
+          messagesScrollRef.current.scrollTop = messagesScrollRef.current.scrollHeight;
+        }
+      });
     }
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
   }, [messages, isStreaming]);
 
   const stopMicCapture = () => {
@@ -1892,25 +2150,30 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
       : interimSpeech
     : draft;
 
+  const startVoiceSessionRef = useRef(startVoiceSession);
+  startVoiceSessionRef.current = startVoiceSession;
+  const finishVoiceSessionRef = useRef(finishVoiceSession);
+  finishVoiceSessionRef.current = finishVoiceSession;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        void startVoiceSession();
+        void startVoiceSessionRef.current();
       } else if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        void startVoiceSession('dictate');
+        void startVoiceSessionRef.current('dictate');
       } else if (e.key === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        void startVoiceSession('live');
+        void startVoiceSessionRef.current('live');
       } else if (e.key === 'Escape' && isDictatingRef.current) {
         e.preventDefault();
-        void finishVoiceSession({ cancel: true });
+        void finishVoiceSessionRef.current({ cancel: true });
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, []);
 
   const attachSavedPhoto = async (
     payload: { name?: string; sourcePath?: string; base64DataUrl?: string },
@@ -2014,6 +2277,17 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     onSendMessage(finalMessage);
   };
 
+  const selectOptions = useMemo(
+    () => [
+      { value: '', label: 'Engine default', description: 'Active engine default model' },
+      ...models.map((m) => ({
+        value: m.slug,
+        label: m.name,
+      })),
+    ],
+    [models],
+  );
+
   const quickActions = useMemo(
     () => [
       {
@@ -2040,111 +2314,18 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
     [],
   );
 
+  const onOpenDiagramTokenRef = useRef(onOpenDiagramToken);
+  onOpenDiagramTokenRef.current = onOpenDiagramToken;
+  const onOpenSourceLinkRef = useRef(onOpenSourceLink);
+  onOpenSourceLinkRef.current = onOpenSourceLink;
   const markdownComponents = useMemo(
-    () => buildMarkdownComponents(onOpenDiagramToken, onOpenSourceLink),
-    [onOpenDiagramToken, onOpenSourceLink],
+    () =>
+      buildStudyMarkdownComponents(
+        (token) => onOpenDiagramTokenRef.current(token),
+        (href, label) => onOpenSourceLinkRef.current(href, label),
+      ),
+    [],
   );
-
-  const renderAssistantBody = (raw: string) => {
-    const { cleanMarkdown, standardAnswers } = parseMentorContent(raw);
-    const segments = cleanMarkdown.split(
-      /(> \[\[(?:STD_CARD_\d+|ROADMAP_STREAMING|ROADMAP_READY_\d+|FLASHCARDS_STREAMING|FLASHCARDS_READY)\]\])/g,
-    );
-
-    return (
-      <div className="space-y-2">
-        {segments.map((seg, i) => {
-          const cardMatch = seg.match(/^> \[\[STD_CARD_(\d+)\]\]$/);
-          if (cardMatch) {
-            const idx = Number(cardMatch[1]);
-            const ans = standardAnswers[idx];
-            return ans ? (
-              <StandardAnswerCard
-                key={`std-${i}`}
-                content={ans}
-                defaultOpen={mentorMode === 'guided-auto-standard' || idx === standardAnswers.length - 1}
-                markdownComponents={markdownComponents}
-                onSaveNote={() =>
-                  onSaveToNotes(
-                    activeTopic?.title ? `${activeTopic.title} — Standard Answer` : 'Standard Answer Note',
-                    cleanTextForNote(ans),
-                  )
-                }
-              />
-            ) : null;
-          }
-
-          if (seg === '> [[ROADMAP_STREAMING]]') {
-            return (
-              <div
-                key={`rm-stream-${i}`}
-                className="my-2 inline-flex items-center gap-2.5 rounded-xl border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-3.5 py-2 text-xs text-[#7dd3fc]"
-              >
-                <span className="h-2 w-2 animate-ping rounded-full bg-[#38bdf8]" />
-                <ListTree className="h-3.5 w-3.5 text-[#38bdf8]" />
-                <span className="font-medium">Building Topic → Sub-topic → Sub-sub-topic Roadmap…</span>
-              </div>
-            );
-          }
-
-          const rmReady = seg.match(/^> \[\[ROADMAP_READY_(\d+)\]\]$/);
-          if (rmReady) {
-            return (
-              <div
-                key={`rm-ready-${i}`}
-                className="my-1.5 inline-flex items-center gap-2 rounded-lg border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-1.5 text-xs text-[#34d399]"
-              >
-                <ListTree className="h-3.5 w-3.5" />
-                <span>
-                  Synced <strong>{rmReady[1]}</strong> unit{rmReady[1] === '1' ? '' : 's'} to Topic Roadmap →
-                </span>
-              </div>
-            );
-          }
-
-          if (seg === '> [[FLASHCARDS_STREAMING]]') {
-            return (
-              <div
-                key={`fc-stream-${i}`}
-                className="my-2 inline-flex items-center gap-2.5 rounded-xl border border-[#38bdf8]/40 bg-[#38bdf8]/10 px-3.5 py-2 text-xs text-[#7dd3fc]"
-              >
-                <span className="h-2 w-2 animate-ping rounded-full bg-[#38bdf8]" />
-                <Layers className="h-3.5 w-3.5 text-[#38bdf8]" />
-                <span className="font-medium">Generating Active-Recall Flashcards…</span>
-              </div>
-            );
-          }
-
-          if (seg === '> [[FLASHCARDS_READY]]') {
-            return (
-              <div
-                key={`fc-ready-${i}`}
-                className="my-1.5 inline-flex items-center gap-2 rounded-lg border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-1.5 text-xs text-[#34d399]"
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>Added generated flashcards to your Cards deck</span>
-              </div>
-            );
-          }
-
-          if (!seg.trim()) return null;
-
-          return (
-            <div key={`md-${i}`} className="study-prose">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm, remarkMath]}
-                rehypePlugins={[rehypeLiteralBr, [rehypeKatex, { strict: false }]]}
-                urlTransform={(url) => url}
-                components={markdownComponents}
-              >
-                {seg}
-              </ReactMarkdown>
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
 
   return (
     <main
@@ -2206,7 +2387,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
         </div>
       )}
       {/* Multi-Thread Unit Tabs */}
-      <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.07] bg-[#121317]/88 px-3 py-2 backdrop-blur-xl sm:px-4">
+      <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.07] bg-[#121317] px-3 py-2 sm:px-4">
         {threads.map((t) => {
           const isCur = t.id === activeThreadId;
           return (
@@ -2252,7 +2433,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
       </div>
 
       {/* Chat Toolbar (Single compact scrollable strip on phone; wrapped cleanly on desktop) */}
-      <header className="no-scrollbar relative z-20 flex shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b border-white/[0.07] bg-[#121317]/82 px-3 py-2 backdrop-blur-xl sm:px-4 sm:py-2.5 md:flex-wrap md:overflow-visible">
+      <header className="no-scrollbar relative z-20 flex shrink-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b border-white/[0.07] bg-[#101218] px-3 py-2 sm:px-4 sm:py-2.5 md:flex-wrap md:overflow-visible">
         <div className="flex shrink-0 items-center gap-2 md:min-w-0">
           <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 py-1 font-sans text-xs font-medium text-[#7aa8ff]">
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -2383,13 +2564,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             align="right"
             icon={<Cpu className="h-3.5 w-3.5" />}
             title="Select AI Model"
-            options={[
-              { value: '', label: 'Engine default', description: 'Active engine default model' },
-              ...models.map((m) => ({
-                value: m.slug,
-                label: m.name,
-              })),
-            ]}
+            options={selectOptions}
           />
 
           {onOpenAiSettings && (
@@ -2425,150 +2600,20 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
         }}
         className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5 md:px-7"
       >
-        {messages.length === 0 ? (
-          <div className="animate-scale-in mx-auto mt-6 max-w-xl rounded-3xl border border-white/15 bg-[#0b0d14]/82 p-6 shadow-xl backdrop-blur-xl sm:mt-10 sm:p-7">
-            <div className="flex items-center gap-2 font-sans text-xs font-semibold tracking-wide text-[#38bdf8]">
-              <Terminal className="h-4 w-4" />
-              <span>Socratic Mentor Ready</span>
-            </div>
-            <h2 className="mt-3 font-display text-lg font-semibold text-[#f5f5f4] sm:text-xl">
-              What unit or concept do you want to master today?
-            </h2>
-            <p className="mt-2 text-xs leading-relaxed text-[#a1a1aa]">
-              Check the PDFs, notes, or folders you want in the left <strong className="text-[#e4e4e7]">Sources</strong>{' '}
-              sidebar, then ask below. I will break it into sub-sub-topics, quiz your intuition one hint at a time,
-              and link diagrams directly from your PDFs.
-            </p>
-            <div className="mt-4 grid gap-2 sm:grid-cols-2">
-              {[
-                'Break my selected sources into a Unit -> Sub-sub-topic study roadmap and start with the first concept.',
-                'I want to revise Unit 2 step-by-step using Socratic questions and diagram links.',
-                'Quiz me on high-yield exam pitfalls and 5-mark/10-mark derivations from these files.',
-                'Help me derive the core algorithms/theorems here one hint at a time.',
-              ].map((starter) => (
-                <button
-                  key={starter}
-                  type="button"
-                  onClick={() => onSendMessage(starter)}
-                  className="rounded-xl border border-[#27272a] bg-[#08080a] p-3 text-left text-xs text-[#d4d4d8] transition-all duration-150 hover:-translate-y-0.5 hover:border-[#38bdf8]/60 hover:bg-[#121217] active:scale-[0.98]"
-                >
-                  {starter}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="mx-auto max-w-3xl space-y-4 sm:space-y-5">
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                data-doubt-source={
-                  msg.role === 'user'
-                    ? 'Your Question'
-                    : activeTopic?.title
-                      ? `Mentor Chat • ${activeTopic.title}`
-                      : 'Mentor Chat'
-                }
-                className={`animate-slide-up rounded-2xl border p-4 shadow-sm transition-colors duration-200 sm:p-5 ${
-                  msg.role === 'user'
-                    ? 'ml-auto max-w-[92%] border-[#38bdf8]/35 bg-gradient-to-br from-[#1e3fd8]/25 via-[#2552f5]/15 to-[#38bdf8]/10 text-[#f5f5f4] backdrop-blur-md sm:max-w-[85%]'
-                    : 'border-white/10 bg-[#0b0d14]/82 text-[#e4e4e7] backdrop-blur-md hover:border-[#38bdf8]/35'
-                }`}
-              >
-                <div className="mb-2 flex items-center justify-between font-sans text-xs text-[#71717a]">
-                  <span className={`font-semibold ${msg.role === 'user' ? 'text-[#38bdf8]' : 'text-[#a1a1aa]'}`}>
-                    {msg.role === 'user' ? 'You' : 'Socratic Mentor'}
-                  </span>
-                  <div className="flex items-center gap-2.5">
-                    {msg.role === 'assistant' && msg.content && !msg.streaming && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const cleaned = cleanTextForNote(msg.content);
-                          if (!cleaned) return;
-                          const firstLine =
-                            cleaned
-                              .split('\n')
-                              .map((l) => l.replace(/^#+\s*|[*_`]/g, '').trim())
-                              .find((l) => l.length > 3) || 'Mentor Note';
-                          onSaveToNotes(
-                            activeTopic?.title || firstLine.slice(0, 48),
-                            cleaned,
-                          );
-                          setSavedNoteMsgId(msg.id);
-                          window.setTimeout(() => setSavedNoteMsgId(null), 1500);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#0d1018] px-2 py-0.5 font-sans text-[11px] font-medium text-[#a1a1aa] transition hover:border-[#f59e0b]/50 hover:text-[#fbbf24]"
-                        title="Save this reply into Study Notes"
-                      >
-                        {savedNoteMsgId === msg.id ? (
-                          <Check className="h-3 w-3 text-[#10b981]" />
-                        ) : (
-                          <NotebookPen className="h-3 w-3 text-[#f59e0b]" />
-                        )}
-                        <span>{savedNoteMsgId === msg.id ? 'Saved' : 'Save Note'}</span>
-                      </button>
-                    )}
-                    {msg.usage?.total_tokens ? (
-                      <span className="font-sans text-[11px] font-medium tabular-nums text-[#71717a]">
-                        {msg.usage.total_tokens.toLocaleString()} tok
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-
-                {/* Live tool activity chips */}
-                {msg.tools && msg.tools.length > 0 && (
-                  <div className="mb-2.5 flex flex-wrap gap-1.5">
-                    {msg.tools.slice(-4).map((t, idx) => (
-                      <span
-                        key={`${t.stepIndex}-${idx}`}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
-                          t.state === 'ACTIVE'
-                            ? 'border-[#38bdf8]/40 bg-[#38bdf8]/10 text-[#38bdf8]'
-                            : 'border-[#27272a] bg-[#121217] text-[#a1a1aa]'
-                        }`}
-                      >
-                        <Terminal className="h-2.5 w-2.5" />
-                        <span>
-                          {t.toolName}: {t.summary || t.state}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {msg.error && (
-                  <div className="mb-2 flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-300">
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{msg.error}</span>
-                  </div>
-                )}
-
-                {msg.role === 'user' ? (
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed">{msg.content}</p>
-                ) : msg.content ? (
-                  renderAssistantBody(msg.content)
-                ) : msg.streaming ? (
-                  <span className="inline-flex items-center gap-2.5 font-mono text-xs text-[#38bdf8]">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                      <span className="typing-dot typing-dot-2 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                      <span className="typing-dot typing-dot-3 h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
-                    </span>
-                    <span>Thinking &amp; inspecting your selected sources…</span>
-                  </span>
-                ) : null}
-              </div>
-            ))}
-            <div ref={bottomRef} />
-          </div>
-        )}
+        <MessageListPane
+          messages={messages}
+          mentorMode={mentorMode}
+          activeTopicTitle={activeTopic?.title}
+          markdownComponents={markdownComponents}
+          onSaveToNotes={stableSaveToNotes}
+          onSendStarter={stableSendMessage}
+          bottomRef={bottomRef}
+        />
       </div>
 
       {/* Input Composer */}
-      <div className="shrink-0 border-t border-white/10 bg-[#0b0d14]/80 px-3 py-2.5 backdrop-blur-xl sm:px-5 md:px-7 md:py-3">
-        <div className="mx-auto max-w-3xl space-y-2">
+      <div className="shrink-0 border-t border-white/10 bg-[#0d1018] px-2.5 py-2 sm:px-5 sm:py-2.5 md:px-7 md:py-3">
+        <div className="mx-auto max-w-3xl space-y-1.5 sm:space-y-2">
           {focusedRefs.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-mono text-[10px] uppercase tracking-wider text-[#71717a]">
@@ -2600,7 +2645,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
           )}
 
           {messages.length > 0 && (
-            <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap">
+            <div className="no-scrollbar hidden flex-nowrap gap-1.5 overflow-x-auto pb-0.5 sm:flex sm:flex-wrap">
               {quickActions.map((qa) => {
                 const Icon = qa.icon;
                 return (
@@ -2616,6 +2661,60 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {/* Compact Mobile Action Tray (opened via + button) */}
+          {showMobileActions && (
+            <div className="space-y-2 rounded-xl border border-white/[0.1] bg-[#121317] p-2.5 sm:hidden">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileActions(false);
+                    handlePickPhotos();
+                  }}
+                  disabled={isStreaming}
+                  className="flex h-8 items-center justify-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#e4e4e7] active:scale-[0.98] disabled:opacity-40"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-[#34d399]" />
+                  <span>Photo / Notes</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileActions(false);
+                    onOpenScratchpad();
+                  }}
+                  disabled={isStreaming}
+                  className="flex h-8 items-center justify-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-[#e4e4e7] active:scale-[0.98] disabled:opacity-40"
+                >
+                  <PenTool className="h-3.5 w-3.5 text-[#8b94a5]" />
+                  <span>Sketch Pad</span>
+                </button>
+              </div>
+              {messages.length > 0 && (
+                <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pt-0.5">
+                  {quickActions.map((qa) => {
+                    const Icon = qa.icon;
+                    return (
+                      <button
+                        key={qa.label}
+                        type="button"
+                        disabled={isStreaming}
+                        onClick={() => {
+                          setShowMobileActions(false);
+                          onSendMessage(qa.prompt);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/[0.09] bg-[#0d1018] px-2.5 py-1 text-[11px] font-medium text-[#d4d4d8] active:scale-[0.97] disabled:opacity-40"
+                      >
+                        <Icon className="h-3 w-3 text-[#6094ff]" />
+                        <span>{qa.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -2836,7 +2935,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
+          <form onSubmit={handleSubmit} className="flex items-end gap-1.5 sm:gap-2">
             <input
               ref={mobilePhotoInputRef}
               type="file"
@@ -2858,8 +2957,22 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
               }}
             />
 
+            {/* Mobile + Button (Photo, Sketch, Quick Prompts) */}
+            <button
+              type="button"
+              onClick={() => setShowMobileActions((v) => !v)}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition sm:hidden ${
+                showMobileActions
+                  ? 'border-[#4f7cff]/60 bg-[#4f7cff]/20 text-white'
+                  : 'border-white/[0.1] bg-white/[0.04] text-[#9ca3af] hover:text-white'
+              }`}
+              title="Photo, Sketch & Quick Actions"
+            >
+              <Plus className={`h-4 w-4 transition-transform ${showMobileActions ? 'rotate-45' : ''}`} />
+            </button>
+
             <textarea
-              rows={2}
+              rows={1}
               value={composerText}
               onChange={(e) => {
                 setInterimSpeech('');
@@ -2872,25 +2985,50 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                   handleSubmit();
                 }
               }}
-              placeholder="Write your approach, /voice, or press F5 to Speak..."
-              className="order-1 max-h-36 min-h-[44px] min-w-0 flex-1 basis-[calc(100%-86px)] resize-y rounded-xl border border-white/[0.1] bg-[#0d0e12] px-3 py-2.5 text-sm text-[#f5f5f4] placeholder-[#6b7280] transition focus:border-[#4f7cff] focus:ring-2 focus:ring-[#4f7cff]/20 focus:outline-none sm:order-2 sm:basis-auto sm:px-3.5"
+              placeholder="Ask anything or tap mic…"
+              className="max-h-28 min-h-[38px] min-w-0 flex-1 resize-none rounded-xl border border-white/[0.1] bg-[#0d0e12] px-3 py-2 text-[13.5px] text-[#f5f5f4] placeholder-[#6b7280] transition-colors focus:border-[#4f7cff] focus:outline-none sm:order-2 sm:max-h-36 sm:min-h-[44px] sm:resize-y sm:px-3.5 sm:py-2.5 sm:text-sm"
             />
 
-            <div className="order-2 shrink-0 sm:order-3">
+            {/* Mobile inline Voice Mic button */}
+            <button
+              type="button"
+              onClick={toggleDictation}
+              disabled={isStreaming || isTranscribing}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition active:scale-[0.97] disabled:opacity-40 sm:hidden ${
+                isDictating
+                  ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                  : isTranscribing
+                    ? 'border-[#4f7cff]/50 bg-[#4f7cff]/20 text-[#93c5fd]'
+                    : 'border-white/[0.1] bg-white/[0.04] text-[#6094ff]'
+              }`}
+              title="Voice input"
+            >
+              {isTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isDictating ? (
+                <MicOff className="h-4 w-4 animate-pulse text-rose-400" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
+
+            <div className="shrink-0 sm:order-3">
               {isStreaming ? (
                 <button
                   type="button"
                   onClick={onStopStreaming}
-                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/15 px-3.5 text-xs font-semibold text-red-300 transition-all hover:bg-red-500/25 active:scale-[0.97] sm:px-4"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/15 text-xs font-semibold text-red-300 transition-all hover:bg-red-500/25 active:scale-[0.97] sm:h-11 sm:w-auto sm:px-4"
+                  title="Stop generating"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
-                  <span>Stop</span>
+                  <span className="hidden sm:inline">Stop</span>
                 </button>
               ) : (
                 <button
                   type="submit"
                   disabled={!composerText.trim() && attachedPhotos.length === 0}
-                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] px-3.5 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_12px_rgba(50,88,216,0.4)] transition-all hover:brightness-110 active:scale-[0.97] disabled:opacity-40 disabled:shadow-none sm:px-4"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/[0.18] bg-gradient-to-b from-[#4f7cff] to-[#3258d8] text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_12px_rgba(50,88,216,0.4)] transition-all hover:brightness-110 active:scale-[0.97] disabled:opacity-40 disabled:shadow-none sm:h-11 sm:w-auto sm:px-4"
+                  title="Send"
                 >
                   <Send className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Send</span>
@@ -2898,12 +3036,13 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
               )}
             </div>
 
-            <div className="order-3 flex w-full items-center gap-1.5 sm:order-1 sm:w-auto sm:gap-2">
+            {/* Desktop inline Photo / Sketch / Speak controls */}
+            <div className="hidden shrink-0 items-center gap-2 sm:order-1 sm:flex">
               <button
                 type="button"
                 onClick={handlePickPhotos}
                 disabled={isStreaming}
-                className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3"
+                className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40"
                 title="Upload Photo / Handwritten Notes"
               >
                 <ImagePlus className="h-3.5 w-3.5 text-[#34d399]" />
@@ -2914,7 +3053,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                 type="button"
                 onClick={onOpenScratchpad}
                 disabled={isStreaming}
-                className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3"
+                className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3 text-xs text-[#d4d4d8] transition-all hover:border-[#4f7cff]/50 hover:text-white active:scale-[0.97] disabled:opacity-40"
                 title="Open Diagram Sketch & Trace Table Scratchpad"
               >
                 <PenTool className="h-3.5 w-3.5 text-[#8b94a5]" />
@@ -2925,7 +3064,7 @@ export const MentorChatPane: React.FC<MentorChatPaneProps> = ({
                 type="button"
                 onClick={toggleDictation}
                 disabled={isStreaming || isTranscribing}
-                className={`flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-40 sm:h-11 sm:flex-none sm:px-3 ${
+                className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-all active:scale-[0.97] disabled:opacity-40 ${
                   isDictating
                     ? 'border-rose-500/60 bg-rose-500/20 text-rose-200 shadow-[0_0_16px_rgba(244,63,94,0.22)]'
                     : isTranscribing

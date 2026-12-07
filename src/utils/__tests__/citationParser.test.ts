@@ -10,8 +10,10 @@ import {
   decodeDiagramStudyUrl,
   normalizeStudyMarkdown,
   parseMentorContent,
+  prepareNoteMarkdownForPreview,
   rehypeLiteralBr,
 } from '../citationParser';
+import { buildStudyMarkdownComponents } from '@/components/studyMarkdownComponents';
 
 describe('citationParser', () => {
   it('extracts roadmap, standard answer cards, and clickable diagram links', () => {
@@ -107,5 +109,54 @@ $$\\begin{aligned} \\text{Total Weight} &= 7\\% + 9\\% \\\\ &= 16\\% \\end{align
     expect(html).not.toContain('&lt;br&gt;');
     expect(html).toContain('<br/>');
     expect(html).toContain('<h5>1. Self-awareness');
+  });
+
+  it('restores legacy diagram references and renders clickable diagram & source buttons for notes', () => {
+    const noteMd = [
+      '## DAC Architecture',
+      '> **Diagram Reference:** R-2R Ladder Circuit (`unit4.pdf`, 12)',
+      '[[DIAGRAM|unit4.pdf|L45|FIG 2|Weighted Resistor Network]]',
+      '[View Notes](notes.md#L10)',
+    ].join('\n\n');
+
+    const prepared = prepareNoteMarkdownForPreview(noteMd);
+    expect(prepared).toContain('study-ref://diagram?');
+    expect(prepared).not.toContain('[[DIAGRAM|');
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        {
+          remarkPlugins: [remarkGfm, remarkMath],
+          rehypePlugins: [rehypeLiteralBr, [rehypeKatex, { strict: false }]],
+          urlTransform: (url: string) => url,
+          components: buildStudyMarkdownComponents(() => {}, () => {}),
+        },
+        prepared,
+      ),
+    );
+
+    expect(html).toContain('<button type="button"');
+    expect(html).toContain('View Diagram: R-2R Ladder Circuit (p. 12)');
+    expect(html).toContain('View Diagram: Weighted Resistor Network');
+    expect(html).toContain('View Notes');
+  });
+
+  it('extracts and combines multiple [[ROADMAP]] blocks with trailing commas', () => {
+    const raw = `
+[[ROADMAP]]
+[{"title":"UNIT 1: Automata","level":"unit","children":[{"title":"1. DFA","level":"topic","children":[],}],},]
+[[/ROADMAP]]
+
+[[ROADMAP]]
+[{"title":"UNIT 2: CFG","level":"unit","children":[{"title":"1. Ambiguity","level":"topic","children":[]}]}]
+[[/ROADMAP]]
+`;
+    const parsed = parseMentorContent(raw);
+    expect(parsed.roadmapStatus).toBe('ready');
+    expect(parsed.roadmap).toHaveLength(2);
+    expect(parsed.roadmap?.[0].title).toBe('UNIT 1: Automata');
+    expect(parsed.roadmap?.[1].title).toBe('UNIT 2: CFG');
+    expect(parsed.cleanMarkdown).not.toContain('[[ROADMAP]]');
   });
 });

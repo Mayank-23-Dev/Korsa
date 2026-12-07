@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyModelInfo, AgyStreamPayload } from '../../src/types/study';
 import {
+  fetchAvailableGeminiModels,
   GEMINI_PRESET_MODELS,
   streamGeminiTurn,
   streamOpenAiCompatTurn,
@@ -95,6 +96,19 @@ export class AiRouter {
   async listModels(forceRefresh = false): Promise<AgyModelInfo[]> {
     const cfg = this.aiConfigStore.readConfig();
     if (cfg.activeEngine === 'gemini') {
+      if (cfg.geminiApiKey.trim()) {
+        try {
+          const live = await fetchAvailableGeminiModels(cfg.geminiApiKey, { forceRefresh });
+          if (live.length > 0) {
+            if (cfg.geminiModel && !live.some((m) => m.slug === cfg.geminiModel)) {
+              return [{ slug: cfg.geminiModel, name: cfg.geminiModel }, ...live];
+            }
+            return live;
+          }
+        } catch {
+          // fallback cleanly below
+        }
+      }
       return GEMINI_PRESET_MODELS;
     }
     if (cfg.activeEngine === 'openai-compat') {

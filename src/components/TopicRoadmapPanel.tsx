@@ -14,22 +14,18 @@ import {
   Plus,
   Pencil,
   Trash2,
-  Lightbulb,
-  X,
   Globe,
   RefreshCw,
   BookOpenCheck,
 } from 'lucide-react';
-import type { SourceIndex, StudyTopicNode, TopicStatus } from '@/types/study';
+import type { StudyTopicNode, TopicStatus } from '@/types/study';
 import {
   addChildTopic,
   addRootTopic,
   collectExpandableTopicIds,
   computeRoadmapStats,
-  findUnrecognizedTopicSuggestions,
   removeTopicFromTree,
   renameTopicInTree,
-  type TopicSuggestion,
 } from '@/utils/roadmapUtils';
 
 interface TopicRoadmapPanelProps {
@@ -39,13 +35,8 @@ interface TopicRoadmapPanelProps {
   isGlobalThread: boolean;
   roadmapScope: 'thread' | 'global';
   hasGlobalRoadmap: boolean;
-  sourceIndex: SourceIndex | null;
-  selectedPaths: string[];
-  excludedPaths: string[];
   expandedTopicIds: string[];
-  dismissedTitles: string[];
   onChangeExpandedTopicIds: (ids: string[]) => void;
-  onChangeDismissedTitles: (titles: string[]) => void;
   onChangeRoadmapScope: (scope: 'thread' | 'global') => void;
   onSyncFromGlobal: () => void;
   onSelectTopic: (node: StudyTopicNode) => void;
@@ -62,20 +53,15 @@ const LEVEL_BADGE: Record<StudyTopicNode['level'], string> = {
   subsubtopic: 'border-white/[0.06] bg-white/[0.02] text-[#6b7280]',
 };
 
-export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
+export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = React.memo(({
   width,
   roadmap,
   activeTopicId,
   isGlobalThread,
   roadmapScope,
   hasGlobalRoadmap,
-  sourceIndex,
-  selectedPaths,
-  excludedPaths,
   expandedTopicIds,
-  dismissedTitles,
   onChangeExpandedTopicIds,
-  onChangeDismissedTitles,
   onChangeRoadmapScope,
   onSyncFromGlobal,
   onSelectTopic,
@@ -89,7 +75,6 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
   const [editDraft, setEditDraft] = useState('');
   const [addingParentId, setAddingParentId] = useState<string | 'ROOT' | null>(null);
   const [addDraft, setAddDraft] = useState('');
-  const [showSuggestions, setShowSuggestions] = useState(true);
 
   const editInputRef = useRef<HTMLInputElement>(null);
   const addInputRef = useRef<HTMLInputElement>(null);
@@ -122,18 +107,6 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
 
   const stats = useMemo(() => computeRoadmapStats(roadmap), [roadmap]);
   const pctDone = stats.total > 0 ? Math.round(((stats.mastered + stats.derived * 0.5) / stats.total) * 100) : 0;
-
-  const suggestions = useMemo(
-    () =>
-      findUnrecognizedTopicSuggestions(
-        sourceIndex,
-        selectedPaths,
-        excludedPaths,
-        roadmap,
-        dismissedTitles,
-      ),
-    [sourceIndex, selectedPaths, excludedPaths, roadmap, dismissedTitles],
-  );
 
   const toggleExpand = (id: string) => {
     const next = new Set(expandedIds);
@@ -172,16 +145,6 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
     } else {
       onChangeExpandedTopicIds(Array.from(new Set([...expandedTopicIds, targetParent])));
       await onUpdateRoadmap(addChildTopic(roadmap, targetParent, trimmed));
-    }
-  };
-
-  const handleAddSuggestion = async (sug: TopicSuggestion, intoActive = false) => {
-    const hint = sug.page ? `${sug.file}#p${sug.page}` : sug.file;
-    if (intoActive && activeTopicId) {
-      onChangeExpandedTopicIds(Array.from(new Set([...expandedTopicIds, activeTopicId])));
-      await onUpdateRoadmap(addChildTopic(roadmap, activeTopicId, sug.title, hint));
-    } else {
-      await onUpdateRoadmap(addRootTopic(roadmap, sug.title, sug.suggestedLevel, hint));
     }
   };
 
@@ -394,7 +357,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
   return (
     <aside
       style={width ? ({ '--panel-w': `${width}px` } as React.CSSProperties) : undefined}
-      className="animate-slide-right relative z-10 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-l border-white/[0.08] bg-[#121317]/92 backdrop-blur-xl md:w-[var(--panel-w,328px)]"
+      className="animate-slide-right relative z-10 flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden border-l border-white/[0.08] bg-[#121317] md:w-[var(--panel-w,328px)]"
     >
       {/* Header */}
       <div className="border-b border-white/[0.07] px-4 py-3.5">
@@ -444,7 +407,7 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
               type="button"
               onClick={onRequestBreakdown}
               className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/[0.12] bg-gradient-to-b from-white/[0.09] to-white/[0.03] px-2.5 text-[11.5px] font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition hover:border-[#4f7cff]/50 hover:text-[#93b7ff]"
-              title="Ask mentor to break selected sources into sub-sub-topics"
+              title="Generate complete exam-focused syllabus topic tree & study roadmap from selected sources"
             >
               <GitBranch className="h-3 w-3 text-[#6094ff]" />
               <span>AI</span>
@@ -554,81 +517,12 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
         {roadmap.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#27272a] bg-[#08080a] p-4 text-center">
             <p className="text-xs leading-relaxed text-[#a1a1aa]">
-              Click <strong className="text-[#38bdf8]">AI</strong> to auto-breakdown selected notes, press{' '}
-              <strong className="text-[#f5f5f4]">+</strong> to add units manually, or add suggestions below.
+              Click <strong className="text-[#38bdf8]">AI</strong> to structure everything in context per your syllabus mapper prompt, or press{' '}
+              <strong className="text-[#f5f5f4]">+</strong> to add units manually.
             </p>
           </div>
         ) : (
           <div className="space-y-1.5">{roadmap.map((n) => renderTopic(n, 0))}</div>
-        )}
-
-        {/* Unrecognized Topics Suggested from Active Sources */}
-        {suggestions.length > 0 && (
-          <div className="mt-5 rounded-xl border border-white/[0.08] bg-white/[0.02]">
-            <button
-              type="button"
-              onClick={() => setShowSuggestions((v) => !v)}
-              className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-[#e4e4e7] transition hover:text-white"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Lightbulb className="h-3.5 w-3.5 text-[#f59e0b]" />
-                <span>Unrecognized Topics ({suggestions.length})</span>
-              </span>
-              {showSuggestions ? (
-                <ChevronDown className="h-3.5 w-3.5 text-[#71717a]" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-[#71717a]" />
-              )}
-            </button>
-
-            {showSuggestions && (
-              <div className="max-h-60 space-y-2 overflow-y-auto border-t border-white/[0.07] p-2.5">
-                {suggestions.map((sug) => (
-                  <div
-                    key={sug.id}
-                    className="group rounded-xl border border-white/[0.07] bg-white/[0.025] p-2.5 transition hover:border-white/[0.14] hover:bg-white/[0.04]"
-                  >
-                    <p className="line-clamp-2 text-xs font-medium leading-snug text-[#e4e4e7]">{sug.title}</p>
-                    <div className="mt-2 flex items-center justify-between gap-2">
-                      <span className="truncate font-sans text-[10.5px] tabular-nums text-[#71717a]" title={sug.file}>
-                        {sug.file.split('/').pop()}
-                        {sug.page ? ` • p.${sug.page}` : ''}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleAddSuggestion(sug, false)}
-                          className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 text-[10.5px] font-medium text-[#7aa8ff] transition hover:border-[#4f7cff]/40 hover:bg-[#4f7cff]/15 hover:text-white"
-                          title="Add to roadmap"
-                        >
-                          <Plus className="h-2.5 w-2.5" />
-                          <span>Add</span>
-                        </button>
-                        {activeTopicId && (
-                          <button
-                            type="button"
-                            onClick={() => handleAddSuggestion(sug, true)}
-                            className="rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10.5px] font-medium text-[#9ca3af] transition hover:border-white/20 hover:text-white"
-                            title="Add inside currently active topic"
-                          >
-                            +Sub
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onChangeDismissedTitles([...dismissedTitles, sug.title])}
-                          className="rounded p-0.5 text-[#52525b] hover:text-[#a1a1aa]"
-                          title="Dismiss suggestion"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
         )}
       </div>
 
@@ -643,4 +537,5 @@ export const TopicRoadmapPanel: React.FC<TopicRoadmapPanelProps> = ({
       </div>
     </aside>
   );
-};
+});
+TopicRoadmapPanel.displayName = 'TopicRoadmapPanel';

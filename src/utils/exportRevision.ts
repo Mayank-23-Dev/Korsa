@@ -2,6 +2,7 @@ import type {
   ChatThread,
   FlashcardItem,
   ReaderAnnotation,
+  StudyNoteItem,
   StudyProject,
   StudyTopicNode,
 } from '@/types/study';
@@ -97,4 +98,42 @@ export function buildRevisionMarkdown(
   }
 
   return sections.join('\n');
+}
+
+/**
+ * Compiles an ordered list of StudyNoteItem entries into a single complete
+ * Markdown document without compressing, truncating, or summarizing any note.
+ */
+export function compileNotesToMarkdown(
+  orderedNotes: StudyNoteItem[],
+  projectName: string,
+): string {
+  const safeProject = projectName.trim() || 'Study Notebook';
+  const lines: string[] = [
+    `# ${safeProject} — Compiled Study Notes`,
+    ``,
+    `- **Compiled Notes:** ${orderedNotes.length}`,
+    `- **Exported:** ${new Date().toLocaleString()}`,
+    ``,
+    `## Sequence Index`,
+    ``,
+  ];
+
+  orderedNotes.forEach((note, idx) => {
+    const title = note.title.trim() || `Note ${idx + 1}`;
+    const topicSuffix = note.topicTitle?.trim() ? ` _(${note.topicTitle.trim()})_` : '';
+    lines.push(`${idx + 1}. **${title}**${topicSuffix}`);
+  });
+
+  orderedNotes.forEach((note, idx) => {
+    const title = note.title.trim() || `Note ${idx + 1}`;
+    lines.push(``, `---`, ``, `# ${idx + 1}. ${title}`, ``);
+    if (note.topicTitle?.trim()) {
+      lines.push(`_Topic: ${note.topicTitle.trim()}_`, ``);
+    }
+    lines.push(note.content ? note.content : `_Empty note._`);
+  });
+
+  lines.push(``);
+  return lines.join('\n');
 }

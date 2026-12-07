@@ -1,16 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   KeyRound,
   Laptop,
+  Search,
   Server,
   Sparkles,
   X,
   Zap,
 } from 'lucide-react';
-import type { AiEngineType, AiProviderConfig } from '@/types/study';
-import { GEMINI_PRESET_MODELS, OPENAI_COMPAT_PRESETS } from '@/lib/aiStreamClient';
+import type { AgyModelInfo, AiEngineType, AiProviderConfig } from '@/types/study';
+import {
+  fetchAvailableGeminiModels,
+  GEMINI_PRESET_MODELS,
+  OPENAI_COMPAT_PRESETS,
+} from '@/lib/aiStreamClient';
 import { getStudyAPI, isElectronDesktop } from '@/lib/studyApiClient';
 
 interface AiEngineSettingsModalProps {
@@ -38,32 +44,73 @@ export const AiEngineSettingsModal: React.FC<AiEngineSettingsModalProps> = ({
     ok: boolean;
     message: string;
     models?: string[];
+    modelDetails?: AgyModelInfo[];
   } | null>(null);
+  const [discoveredGeminiModels, setDiscoveredGeminiModels] = useState<AgyModelInfo[]>([]);
+  const [modelFilter, setModelFilter] = useState('');
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
     setTestResult(null);
+    setModelFilter('');
     getStudyAPI()
       .aiSettings.get()
-      .then((loaded) => setCfg(loaded))
+      .then((loaded) => {
+        setCfg(loaded);
+        if (loaded.geminiApiKey?.trim()) {
+          fetchAvailableGeminiModels(loaded.geminiApiKey)
+            .then((list) => {
+              if (list.length > 0) setDiscoveredGeminiModels(list);
+            })
+            .catch(() => {});
+        }
+      })
       .catch(() => {});
   }, [isOpen]);
+
+  const geminiSelectOptions = useMemo(() => {
+    const map = new Map<string, AgyModelInfo>();
+    for (const m of discoveredGeminiModels) map.set(m.slug, m);
+    for (const m of GEMINI_PRESET_MODELS) {
+      if (!map.has(m.slug)) map.set(m.slug, m);
+    }
+    if (cfg.geminiModel && !map.has(cfg.geminiModel)) {
+      map.set(cfg.geminiModel, { slug: cfg.geminiModel, name: `${cfg.geminiModel} (Custom)` });
+    }
+    return Array.from(map.values());
+  }, [discoveredGeminiModels, cfg.geminiModel]);
 
   if (!isOpen) return null;
 
   const setEngine = (activeEngine: AiEngineType) => {
     setTestResult(null);
+    setModelFilter('');
     setCfg((c) => ({ ...c, activeEngine }));
   };
 
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
+    setModelFilter('');
     try {
       const res = await getStudyAPI().aiSettings.test(cfg);
-      setTestResult({ ok: res.ok, message: res.message, models: res.models });
+      setTestResult({
+        ok: res.ok,
+        message: res.message,
+        models: res.models,
+        modelDetails: res.modelDetails,
+      });
+      if (res.ok && cfg.activeEngine === 'gemini') {
+        const list =
+          res.modelDetails && res.modelDetails.length > 0
+            ? res.modelDetails
+            : (res.models ?? []).map((slug) => ({ slug, name: slug }));
+        if (list.length > 0) {
+          setDiscoveredGeminiModels(list);
+        }
+      }
     } finally {
       setTesting(false);
     }
@@ -87,11 +134,11 @@ export const AiEngineSettingsModal: React.FC<AiEngineSettingsModalProps> = ({
 
   return (
     <div
-      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-md sm:p-5"
+      className="titlebar-no-drag animate-fade-in fixed inset-x-0 bottom-0 top-[52px] z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="animate-scale-in flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317]/98 shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-2xl"
+        className="animate-scale-in flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#121317] shadow-[0_24px_64px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex h-[54px] shrink-0 items-center justify-between border-b border-white/[0.07] bg-[#14161b] px-5">
@@ -183,18 +230,24 @@ export const AiEngineSettingsModal: React.FC<AiEngineSettingsModalProps> = ({
                 />
               </div>
               <div className="space-y-2">
-                <label className="block text-[11px] font-medium text-[#9ca3af]">Gemini Model</label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-medium text-[#9ca3af]">Gemini Model</label>
+                  <span className="font-mono text-[10.5px] text-[#34d399]">{cfg.geminiModel}</span>
+                </div>
                 <select
                   value={cfg.geminiModel}
                   onChange={(e) => setCfg((c) => ({ ...c, geminiModel: e.target.value }))}
                   className="h-9 w-full rounded-xl border border-white/[0.08] bg-[#16181f] px-3 text-xs text-white focus:border-[#4f7cff] focus:outline-none"
                 >
-                  {GEMINI_PRESET_MODELS.map((m) => (
+                  {geminiSelectOptions.map((m) => (
                     <option key={m.slug} value={m.slug}>
                       {m.name}
                     </option>
                   ))}
                 </select>
+                <p className="text-[10.5px] text-[#71717a]">
+                  Click <strong className="text-stone-300">Test Connection</strong> below to load every model supported by your API key and pick from there.
+                </p>
               </div>
             </div>
           )}
@@ -270,34 +323,93 @@ export const AiEngineSettingsModal: React.FC<AiEngineSettingsModalProps> = ({
 
           {testResult && (
             <div
-              className={`space-y-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+              className={`space-y-2.5 rounded-xl border px-3.5 py-2.5 text-xs ${
                 testResult.ok
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-[#34d399]'
                   : 'border-red-500/35 bg-red-500/10 text-red-300'
               }`}
             >
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{testResult.message}</span>
+              <div className="flex items-start gap-2">
+                {testResult.ok ? (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                )}
+                <span className="leading-relaxed">{testResult.message}</span>
               </div>
-              {testResult.ok && testResult.models && testResult.models.length > 0 && cfg.activeEngine === 'openai-compat' && (
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  {testResult.models.slice(0, 8).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setCfg((c) => ({ ...c, openaiModel: m }))}
-                      className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition ${
-                        cfg.openaiModel === m
-                          ? 'border-emerald-400/60 bg-emerald-500/20 text-white'
-                          : 'border-white/[0.1] bg-[#0d0e12]/80 text-[#d4d4d8] hover:border-white/[0.25]'
-                      }`}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              )}
+
+              {testResult.ok &&
+                testResult.models &&
+                testResult.models.length > 0 &&
+                (cfg.activeEngine === 'gemini' || cfg.activeEngine === 'openai-compat') && (() => {
+                  const items =
+                    testResult.modelDetails && testResult.modelDetails.length > 0
+                      ? testResult.modelDetails
+                      : testResult.models.map((slug) => ({ slug, name: slug }));
+                  const q = modelFilter.trim().toLowerCase();
+                  const filtered = q
+                    ? items.filter(
+                        (m) =>
+                          m.slug.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
+                      )
+                    : items;
+                  const activeSlug =
+                    cfg.activeEngine === 'gemini' ? cfg.geminiModel : cfg.openaiModel;
+                  const activeUnavailable =
+                    Boolean(activeSlug) && !items.some((m) => m.slug === activeSlug);
+
+                  return (
+                    <div className="space-y-2 pt-1">
+                      {activeUnavailable && (
+                        <div className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                          Selected model <span className="font-mono">{activeSlug}</span> wasn&apos;t in the returned list — tap any available model below to switch.
+                        </div>
+                      )}
+                      {items.length > 8 && (
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#71717a]" />
+                          <input
+                            value={modelFilter}
+                            onChange={(e) => setModelFilter(e.target.value)}
+                            placeholder={`Filter ${items.length} available models...`}
+                            className="h-7 w-full rounded-lg border border-white/[0.1] bg-[#0d0e12]/90 pl-8 pr-2.5 font-mono text-[11px] text-white placeholder-[#71717a] focus:border-[#4f7cff] focus:outline-none"
+                          />
+                        </div>
+                      )}
+                      <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                        {filtered.map((m) => {
+                          const isSelected = activeSlug === m.slug;
+                          return (
+                            <button
+                              key={m.slug}
+                              type="button"
+                              onClick={() =>
+                                setCfg((c) =>
+                                  cfg.activeEngine === 'gemini'
+                                    ? { ...c, geminiModel: m.slug }
+                                    : { ...c, openaiModel: m.slug },
+                                )
+                              }
+                              title={m.name}
+                              className={`rounded-lg border px-2.5 py-1 text-left font-mono text-[10.5px] transition ${
+                                isSelected
+                                  ? 'border-emerald-400/70 bg-emerald-500/25 font-semibold text-white'
+                                  : 'border-white/[0.1] bg-[#0d0e12]/85 text-[#d4d4d8] hover:border-white/[0.28] hover:text-white'
+                              }`}
+                            >
+                              {m.slug}
+                            </button>
+                          );
+                        })}
+                        {filtered.length === 0 && (
+                          <span className="text-[11px] text-[#9ca3af]">
+                            No models match &ldquo;{modelFilter}&rdquo;.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
             </div>
           )}
         </div>
